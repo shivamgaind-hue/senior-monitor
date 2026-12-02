@@ -88,7 +88,7 @@
     <div class="card">
       <h2>Classroom map</h2>
       <canvas id="map" width="640" height="760"></canvas>
-      <div class="src">Squares: ESP32 N1–N4. Door: left edge. Circles: estimated device
+      <div class="src" id="mapLegend">Squares: ESP32 N1–N4. Door: left edge. Circles: estimated device
         positions (blue phone, purple laptop, ring = uncertainty). SIMULATED device layer.</div>
     </div>
     <div class="card" id="scenCard">
@@ -108,6 +108,16 @@
         CRC-verified decoder, inferred by the unchanged activity-v1 csi:count
         model. Replay and simulation are fully disabled.</div>
       <div class="src" id="predLog"></div>
+    </div>
+    <div class="card" id="hwCard" style="display:none;">
+      <h2>Hardware — 3 boards <span class="pill sim" style="background:#123d22;color:var(--ok)">HMAC-VERIFIED</span></h2>
+      <div class="src" style="margin-bottom:6px;">Board identities from the sha256-verified deploy
+        manifest (N1/N2) and live HMAC-authenticated telemetry (board 3). Board 3's firmware is
+        <b>not in this repository</b>; its record semantics are UNVERIFIED and it carries no CSI,
+        so it is excluded from inference.</div>
+      <div id="boardList"></div>
+      <h2 style="margin-top:10px;">Links <span class="pill sim">single-link model</span></h2>
+      <div id="linkList"></div>
     </div>
   </div>
   <div>
@@ -283,6 +293,53 @@ function render(st) {
     mk(d.status==="PRESENT"?"silence":"wake",
        ()=>api("/api/classroom_device",{id:d.id,action:"transmitting",value:d.status!=="PRESENT"}));
     dl.appendChild(row);
+  }
+  document.getElementById("mapLegend").textContent = live
+    ? "Squares: ESP32 N1 TX + N2 RX (model link) + N3/N4 (planned positions). Board 3 at 192.168.4.7 is telemetry-only (no CSI) and excluded from inference. Device positions: UNAVAILABLE (no real multi-receiver RSSI)."
+    : "Squares: ESP32 N1–N4. Door: left edge. Circles: estimated device positions (blue phone, purple laptop, ring = uncertainty). SIMULATED device layer.";
+  // hardware panels (PHYSICAL LIVE only)
+  const hw = document.getElementById("hwCard");
+  if (live && st.boards) {
+    hw.style.display = "block";
+    const bl = document.getElementById("boardList");
+    bl.innerHTML = "";
+    for (const b of st.boards) {
+      const h = b.health || {};
+      const row = document.createElement("div");
+      row.className = "dev";
+      const healthBits = [];
+      if (h.heap_free != null) healthBits.push(`heap ${h.heap_free}`);
+      if (h.uptime_s != null) healthBits.push(`up ${Math.round(h.uptime_s/60)} min`);
+      if (h.own_rssi_dbm != null) healthBits.push(`assoc RSSI ${h.own_rssi_dbm} dBm`);
+      if (h.csi_drops != null) healthBits.push(`csi_drops ${h.csi_drops}`);
+      if (h.wireless_sequence_gaps != null) healthBits.push(`seq gaps ${h.wireless_sequence_gaps}`);
+      if (h.rate_hz != null) healthBits.push(`${h.rate_hz} Hz`);
+      if (h.received != null) healthBits.push(`${h.received} rx / ${h.bad} bad`);
+      if (h.tx_counter_rate_per_s != null) healthBits.push(`TX counter +${h.tx_counter_rate_per_s}/s`);
+      if (h.last_seen_age_s != null) healthBits.push(`seen ${h.last_seen_age_s}s ago`);
+      row.innerHTML = `${b.node} — ${b.label} <span class="st ${b.status==='LIVE'?'PRESENT':'STALE'}">${b.status}</span><br>` +
+        `<span style="color:var(--dim)">${b.mac} · ${b.ip} · fw ${b.firmware} (${b.firmware_source})<br>` +
+        `${b.telemetry}${healthBits.length?'<br>'+healthBits.join(' · '):''}</span>`;
+      bl.appendChild(row);
+    }
+    const ll = document.getElementById("linkList");
+    ll.innerHTML = "";
+    for (const l of st.links) {
+      const row = document.createElement("div");
+      row.className = "dev";
+      const stats = [];
+      if (l.rate_hz != null) stats.push(`${l.rate_hz} Hz`);
+      if (l.coverage != null) stats.push(`coverage ${(l.coverage*100).toFixed(0)}%`);
+      if (l.rssi_dbm != null) stats.push(`RSSI ${l.rssi_dbm} dBm`);
+      if (l.crc_rejected != null) stats.push(`CRC-rejected ${l.crc_rejected}`);
+      if (l.wireless_sequence_gaps != null) stats.push(`gaps ${l.wireless_sequence_gaps}`);
+      if (l.tx_counter_rate_per_s != null) stats.push(`TX heard at +${l.tx_counter_rate_per_s}/s`);
+      row.innerHTML = `${l.id} <span style="color:${l.used_for_inference?'var(--ok)':'var(--warn,#d29922)'}">${l.used_for_inference?'MODEL INPUT':'DISPLAY ONLY'}</span> <span style="color:var(--dim)">(${l.kind})</span><br>` +
+        `<span style="color:var(--dim)">${stats.join(' · ')}${stats.length?'<br>':''}${l.note}</span>`;
+      ll.appendChild(row);
+    }
+  } else {
+    hw.style.display = "none";
   }
   drawMap(st);
 }

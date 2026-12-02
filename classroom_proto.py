@@ -27,7 +27,10 @@ from __future__ import annotations
 
 import json
 import math
+import socket
+import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -444,16 +447,32 @@ class LiveDeviceEngine:
 
     def __init__(self):
         self._beats = {}   # device_id -> dict(type, ip, first, last, count)
+        self._excluded = {}  # ip -> dict(role, last, count) infrastructure heartbeats
 
-    def heartbeat(self, device_id, dtype=None, ip=None, now=None):
+    def heartbeat(self, device_id, dtype=None, ip=None, now=None, enroll=False):
         now = now if now is not None else time.time()
+        # Infrastructure hosts (ESP32 boards, collector computer) are never
+        # user devices unless the owner explicitly enrolls one as a test
+        # device (enroll=true from the heartbeat page).
+        if ip in INFRA_HOSTS and not enroll:
+            e = self._excluded.setdefault(ip, dict(ip=ip,
+                                                   role=INFRA_HOSTS[ip], count=0))
+            e.update(last=now, attempted_id=device_id)
+            e["count"] += 1
+            return dict(recorded=False, excluded="infrastructure",
+                        role=INFRA_HOSTS[ip], id=device_id, at=now,
+                        hint="infrastructure host; re-enroll with enroll=true to "
+                             "register it as an explicit test device")
         d = self._beats.setdefault(device_id, dict(
             id=device_id, type=dtype or "unknown", first=now, count=0))
         if dtype and d["type"] == "unknown":
             d["type"] = dtype
         d.update(ip=ip, last=now)
         d["count"] += 1
-        return dict(recorded=True, id=device_id, at=now)
+        if ip in INFRA_HOSTS:
+            d["enrolled_infra_test_device"] = True
+        return dict(recorded=True, id=device_id, at=now,
+                    enrolled_test_device=bool(d.get("enrolled_infra_test_device")))
 
     def inventory(self, now=None):
         now = now if now is not None else time.time()
@@ -465,10 +484,20 @@ class LiveDeviceEngine:
             out.append(dict(id=d["id"], type=d["type"], status=status,
                             last_heartbeat=d["last"], heartbeats=d["count"],
                             ip=d.get("ip"),
+                            enrolled_test_device=bool(d.get("enrolled_infra_test_device")),
                             location=None,
                             localization="UNAVAILABLE (no real multi-receiver RSSI)",
                             simulated=False))
         return out
+
+    def excluded(self, now=None):
+        """Infrastructure hosts whose heartbeats were refused (visible so the
+        exclusion is auditable, never silent)."""
+        now = now if now is not None else time.time()
+        return [dict(ip=e["ip"], role=e["role"], attempts=e["count"],
+                     last_attempt=e.get("last"), attempted_id=e.get("attempted_id"),
+                     age_s=round(now - e["last"], 1) if e.get("last") else None)
+                for e in self._excluded.values()]
 
     def counts(self, now=None):
         inv = self.inventory(now)
@@ -476,6 +505,245 @@ class LiveDeviceEngine:
         return dict(phones=sum(1 for d in present if d["type"] == "phone"),
                     laptops=sum(1 for d in present if d["type"] == "laptop"),
                     total=len(present), simulated=False)
+
+
+# ---------------------------------------------------------------- infrastructure
+# PHANTOM-LOCAL static addresses of the sensing infrastructure itself. These
+# hosts are never user devices: heartbeats from them are excluded from the
+# user-device count unless the owner explicitly enrolls the device as a test
+# device (enroll=true from the heartbeat page).
+INFRA_HOSTS = {
+    "192.168.4.1": "esp32-tx (N1, PHANTOM-LOCAL SoftAP)",
+    "192.168.4.2": "esp32-rx (N2, CSI receiver)",
+    "192.168.4.7": "esp32-board3 (unknown firmware, PHANTOM_LINKS_V1 telemetry)",
+    "192.168.4.10": "collector computer (studio host)",
+}
+
+
+class ZoneEstimator:
+    """Preliminary zone-level device location from per-node RSSI vectors.
+
+    Method: inverse-path-loss weighted centroid over the ESP32 node positions
+    (weights = (rssi - FLOOR)^2, clamped >=1), then zone lookup in the room
+    geometry. The method is implemented and unit-tested; the INPUT is not
+    available on the deployed firmware (no board reports third-party RSSI:
+    the RX CSI path filters to the TX MAC, verified in
+    firmware-experiments/wireless-telemetry-v1/rx/main/app_main.c). With no
+    real rssi_by_node vector, estimate() returns None and the UI reports
+    UNAVAILABLE instead of fabricating positions.
+    """
+
+    FLOOR_DBM = -90.0
+
+    def __init__(self, room):
+        esp = [s for s in room.sensors if s["kind"] == "esp32"]
+        self.nodes = [(s["sensor_id"], s["x"], s["y"]) for s in esp]
+        self._geom, _ = room.to_room_geometry()
+
+    def estimate(self, rssi_by_node):
+        """rssi_by_node: {sensor_id: rssi_dbm} -> dict(x, y, zone, method) or
+        None when no/one node heard the device (centroid needs >= 2)."""
+        if not rssi_by_node:
+            return None
+        ws = []
+        for nid, x, y in self.nodes:
+            r = rssi_by_node.get(nid)
+            if r is None:
+                continue
+            w = max(float(r) - self.FLOOR_DBM, 1.0) ** 2
+            ws.append((w, x, y))
+        if len(ws) < 2:
+            return None
+        total = sum(w for w, _, _ in ws)
+        x = sum(w * x for w, x, _ in ws) / total
+        y = sum(w * y for w, _, y in ws) / total
+        return dict(x=round(x, 2), y=round(y, 2),
+                    zone=self._geom.zone_of(x, y),
+                    method="rssi-weighted-centroid", n_nodes=len(ws),
+                    simulated=False)
+
+
+class BoardHealth:
+    """Tails the collector journals for per-board health (node_health events)
+    and wireless sequence-gap totals. Read-only; never blocks inference."""
+
+    TAIL_BYTES = 262144
+
+    def __init__(self, journal_paths):
+        # {"N1": path(radar1), "N2": path(radar2)}
+        self.journals = dict(journal_paths)
+
+    def _tail(self, path):
+        p = Path(path)
+        if not p.is_file():
+            return ""
+        with open(p, "rb") as fh:
+            size = p.stat().st_size
+            fh.seek(max(0, size - self.TAIL_BYTES))
+            return fh.read().decode("utf-8", "replace")
+
+    def snapshot(self, now_ns=None):
+        now_ns = now_ns if now_ns is not None else time.monotonic_ns()
+        out = {}
+        for node, path in self.journals.items():
+            health = None
+            gaps_total = 0
+            for line in self._tail(path).splitlines():
+                if '"node_health"' in line:
+                    try:
+                        health = json.loads(line)["payload"]
+                    except (json.JSONDecodeError, KeyError):
+                        continue
+                elif '"wireless_sequence_gap"' in line:
+                    try:
+                        gaps_total = max(gaps_total, int(
+                            json.loads(line)["payload"].get("total_gaps", 0)))
+                    except (json.JSONDecodeError, KeyError, ValueError):
+                        continue
+            entry = {"journal": str(path), "wireless_sequence_gaps": gaps_total}
+            if health:
+                entry.update(
+                    heap_free=health.get("heap_free"), heap_min=health.get("heap_min"),
+                    uptime_s=health.get("uptime_s"),
+                    own_rssi_dbm=health.get("rssi"),
+                    csi_drops=health.get("csi_drops"),
+                    telemetry_drops=health.get("telemetry_drops"),
+                    uart_faults=health.get("uart_faults"),
+                    last_seen_age_s=max(0.0, round((now_ns - health["host_ns"]) / 1e9, 1))
+                    if health.get("host_ns") else None)
+            out[node] = entry
+        return out
+
+
+class Board3Listener:
+    """Receives the third board's HMAC-authenticated telemetry on UDP 8792.
+
+    The board at 192.168.4.7 sends PHW1 datagrams (valid HMAC with the
+    deployment PSK) carrying PHANTOM_LINKS_V1 records at 2 Hz, but its PHW1
+    MAC field is zero-filled and its firmware is NOT in this repository
+    (verified 2026-12-02: backups + firmware-experiments have no such build).
+    Empirically established (3-min capture, experiments/classroom-proto-20261201/
+    board3-capture-8792.jsonl): field1=0 constant; field2 is a monotonic
+    counter growing at the TX CSI rate (~19.7/s: the board hears the TX
+    broadcasts); field4 is a monotonic counter growing ~40.9/s; field3/field5
+    are gauges in [0.17, 0.49]. Exact semantics UNVERIFIED without firmware
+    source. It sends NO CSI records, so it cannot feed the model.
+    Everything it reports is journaled raw for later firmware identification.
+    """
+
+    def __init__(self, journal_path, bind="0.0.0.0", port=8792, key=None,
+                 clock=time.monotonic_ns):
+        self.journal = Path(journal_path)
+        self.bind, self.port = bind, int(port)
+        if key is None:
+            import phantom_wireless as W
+            key = W.key_from_env()
+        self.key = key
+        self.clock = clock
+        self.received = 0
+        self.bad = 0
+        self.gaps = 0
+        self.last_seq = None
+        self.last_addr = None
+        self.last_record = None
+        self.last_seen_ns = None
+        self._times = deque(maxlen=240)      # ~2 min at 2 Hz
+        self._f2 = deque(maxlen=240)         # (t_ns, field2) for counter rate
+        self._stop = threading.Event()
+        self._thread = None
+        self._sock = None
+        self.error = None
+
+    def start(self):
+        try:
+            self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._sock.bind((self.bind, self.port))
+            self._sock.settimeout(0.5)
+        except OSError as exc:
+            self.error = f"cannot bind udp:{self.bind}:{self.port}: {exc}"
+            self._sock = None
+            return self
+        self.journal.parent.mkdir(parents=True, exist_ok=True)
+        self._thread = threading.Thread(target=self._loop, daemon=True,
+                                        name="board3-listener")
+        self._thread.start()
+        return self
+
+    @property
+    def bound_port(self):
+        return self._sock.getsockname()[1] if self._sock else None
+
+    def stop(self):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2)
+        if self._sock:
+            self._sock.close()
+
+    def _loop(self):
+        import phantom_wireless as W
+        with open(self.journal, "a") as fh:
+            while not self._stop.is_set():
+                try:
+                    dg, addr = self._sock.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                now = self.clock()
+                try:
+                    rec = W.decode(self.key, dg)
+                except Exception:
+                    self.bad += 1
+                    continue
+                seq = rec["payload_seq"]
+                if self.last_seq is not None and seq > self.last_seq + 1:
+                    self.gaps += seq - self.last_seq - 1
+                if self.last_seq is None or seq > self.last_seq:
+                    self.last_seq = seq
+                self.received += 1
+                self.last_seen_ns = now
+                self.last_addr = addr[0]
+                self._times.append(now)
+                fields = None
+                for line in rec["lines"]:
+                    if line.startswith("PHANTOM_LINKS_V1,"):
+                        fields = line.split(",")[1:]
+                        break
+                if fields is not None:
+                    self.last_record = fields
+                    try:
+                        self._f2.append((now, float(fields[1])))
+                    except (IndexError, ValueError):
+                        pass
+                fh.write(json.dumps(dict(
+                    wall_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    host_ns=now, addr=addr[0], seq=seq,
+                    device_us=rec["device_us"], lines=rec["lines"])) + "\n")
+                fh.flush()
+
+    def snapshot(self, now_ns=None):
+        now_ns = now_ns if now_ns is not None else self.clock()
+        rate = 0.0
+        if len(self._times) >= 2:
+            span = (self._times[-1] - self._times[0]) / 1e9
+            if span > 0:
+                rate = (len(self._times) - 1) / span
+        f2_rate = None
+        if len(self._f2) >= 2:
+            (t0, v0), (t1, v1) = self._f2[0], self._f2[-1]
+            if t1 > t0:
+                f2_rate = round((v1 - v0) / ((t1 - t0) / 1e9), 2)
+        return dict(bound=(self._sock is not None), port=self.port,
+                    error=self.error, received=self.received, bad=self.bad,
+                    sequence_gaps=self.gaps, rate_hz=round(rate, 2),
+                    last_addr=self.last_addr,
+                    last_seen_age_s=(round((now_ns - self.last_seen_ns) / 1e9, 1)
+                                     if self.last_seen_ns else None),
+                    last_record_fields=list(self.last_record) if self.last_record else None,
+                    tx_counter_rate_per_s=f2_rate,
+                    schema_note="PHANTOM_LINKS_V1 semantics UNVERIFIED (firmware not in repo)")
 
 
 # ---------------------------------------------------------------- scenarios
@@ -534,6 +802,11 @@ class ClassroomService:
         self.live_quality = None
         self._pred_fh = None
         self.pred_log_path = None
+        # hardware panels (live only)
+        self.zone_estimator = ZoneEstimator(self.room)
+        self.board_health = None         # BoardHealth
+        self.board3 = None               # Board3Listener
+        self._board3_journal = None
 
     # -- lazy loads (keeps studio boot fast) --
     def _ensure(self):
@@ -569,9 +842,25 @@ class ClassroomService:
             self.pred_log_path = out / f"live-predictions-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.jsonl"
             self._pred_fh = open(self.pred_log_path, "a")
             self._log_prediction(dict(event="live_start", journal=str(journal_path)))
+            # hardware panels: board health from the collector journals
+            # (radar1 = TX telemetry sits next to the radar2 CSI journal),
+            # plus our own listener for the third board's 8792 telemetry.
+            jp = Path(journal_path)
+            radar1 = jp.parent.parent / "radar1" / "events.jsonl"
+            self.board_health = BoardHealth({"N1": radar1, "N2": jp})
+            self._board3_journal = out / f"board3-telemetry-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.jsonl"
+            try:
+                self.board3 = Board3Listener(self._board3_journal).start()
+            except Exception as exc:                     # never block live mode
+                self.board3 = None
+                self._log_prediction(dict(event="board3_listener_failed", error=str(exc)))
         else:
             self.mode = "replay"
             self.live = None
+            if self.board3:
+                self.board3.stop()
+                self.board3 = None
+            self.board_health = None
             if self._pred_fh:
                 self._log_prediction(dict(event="live_stop"))
                 self._pred_fh.close()
@@ -587,9 +876,11 @@ class ClassroomService:
             self._pred_fh.write(json.dumps(rec) + "\n")
             self._pred_fh.flush()
 
-    def heartbeat(self, device_id, dtype=None, ip=None):
-        """Real enrolled-device heartbeat (PHANTOM-LOCAL)."""
-        return self.live_devices.heartbeat(device_id, dtype=dtype, ip=ip)
+    def heartbeat(self, device_id, dtype=None, ip=None, enroll=False):
+        """Real enrolled-device heartbeat (PHANTOM-LOCAL). Infrastructure
+        hosts are excluded unless enroll=true (explicit test-device enroll)."""
+        return self.live_devices.heartbeat(device_id, dtype=dtype, ip=ip,
+                                           enroll=enroll)
 
     def set_scenario(self, name):
         self._ensure()
@@ -686,6 +977,77 @@ class ClassroomService:
             raise KeyError(f"unknown device action {action!r}")
         return self.state()
 
+    # -- hardware panels (live only) --
+    @staticmethod
+    def _firmware_manifest():
+        """Deployed-firmware facts from the verified deploy backup; honest
+        'unknown' when the backup is absent. Never guesses."""
+        try:
+            m = json.loads((HERE / "backups" / "wireless-deploy-20261130"
+                            / "manifest.json").read_text())
+            return {"tx": m["tx"]["file"].rsplit("/", 1)[-1].replace(".bin", ""),
+                    "rx": m["rx"]["file"].rsplit("/", 1)[-1].replace(".bin", "")}
+        except Exception:
+            return {"tx": "unknown", "rx": "unknown"}
+
+    def _boards_state(self):
+        fw = self._firmware_manifest()
+        health = self.board_health.snapshot() if self.board_health else {}
+        b3 = self.board3.snapshot() if self.board3 else None
+        n1, n2 = health.get("N1", {}), health.get("N2", {})
+        boards = [
+            dict(node="N1", role="tx", label="ESP32 TX (CSI transmitter, PHANTOM-LOCAL SoftAP)",
+                 mac="30:76:f5:94:40:f8", ip="192.168.4.1",
+                 firmware=fw["tx"], firmware_source="deploy manifest sha256-verified",
+                 telemetry="node_health 0.2 Hz (heap, uptime, drop counters)",
+                 health=n1 or None,
+                 status=("LIVE" if n1.get("last_seen_age_s") is not None
+                         and n1["last_seen_age_s"] < 15 else
+                         "STALE" if n1 else "NO DATA")),
+            dict(node="N2", role="rx", label="ESP32 RX (CSI receiver, model input link)",
+                 mac="e0:8c:fe:e6:79:d0", ip="192.168.4.2",
+                 firmware=fw["rx"], firmware_source="deploy manifest sha256-verified",
+                 telemetry="CSI_B64 ~20 Hz + node_health 0.2 Hz",
+                 health=n2 or None,
+                 status=("LIVE" if n2.get("last_seen_age_s") is not None
+                         and n2["last_seen_age_s"] < 15 else
+                         "STALE" if n2 else "NO DATA")),
+            dict(node="B3", role="unknown", label="ESP32 board 3 (firmware NOT in repo)",
+                 mac="00:00:00:00:00:00 (PHW1 identity field zero-filled)",
+                 ip=(b3 or {}).get("last_addr") or "192.168.4.7",
+                 firmware="UNKNOWN - HMAC-authenticated PHANTOM_LINKS_V1 telemetry at ~2 Hz",
+                 firmware_source="empirical (HMAC-verified datagrams, udp/8792)",
+                 telemetry=("PHANTOM_LINKS_V1: counter growing at the TX CSI rate "
+                            "(hears the TX), gauges UNVERIFIED; sends NO CSI"),
+                 health=b3,
+                 status=("LIVE" if b3 and b3.get("last_seen_age_s") is not None
+                         and b3["last_seen_age_s"] < 15 else
+                         "LISTENER ERROR" if (b3 or {}).get("error") else
+                         "NO DATA" if b3 else "LISTENER OFF")),
+        ]
+        return boards
+
+    def _links_state(self):
+        q = self.live_quality or {}
+        b3 = self.board3.snapshot() if self.board3 else {}
+        health = self.board_health.snapshot() if self.board_health else {}
+        n2 = health.get("N2", {})
+        return [
+            dict(id="N1->N2", kind="CSI", used_for_inference=True,
+                 rate_hz=q.get("rate_hz"), coverage=q.get("coverage"),
+                 rssi_dbm=n2.get("own_rssi_dbm"),
+                 crc_rejected=q.get("skipped_bad"),
+                 wireless_sequence_gaps=n2.get("wireless_sequence_gaps"),
+                 note="single trained link: activity-v1 csi:count input (unchanged)"),
+            dict(id="N1->B3", kind="telemetry-only", used_for_inference=False,
+                 rate_hz=b3.get("rate_hz"),
+                 tx_counter_rate_per_s=b3.get("tx_counter_rate_per_s"),
+                 note=("board 3 hears the TX (counter tracks the ~20 Hz TX rate) "
+                       "but reports link statistics only - no CSI records. Excluded "
+                       "from inference until it carries rx firmware (reflash needs "
+                       "owner approval) and multi-link inference is validated.")),
+        ]
+
     def state(self):
         snap = self.tracker.snapshot()
         live = self.mode == "live"
@@ -722,8 +1084,20 @@ class ClassroomService:
                         "real recorded CSI (train partition) via activity-v1 csi:count"),
                 simulated=False),
             devices=dict(counts=dev_counts, inventory=inventory,
-                         note=("real heartbeat-counted enrolled devices; localization UNAVAILABLE"
+                         excluded_infra=(self.live_devices.excluded() if live else []),
+                         zone_estimation=(
+                             "UNAVAILABLE - no board reports third-party RSSI on the "
+                             "deployed firmware (RX CSI path filters to the TX MAC; "
+                             "verified in firmware source). Method implemented "
+                             "(rssi-weighted-centroid); activates when a real "
+                             "multi-receiver RSSI vector exists." if live else
+                             "SIMULATED (weighted-centroid over ESP32 positions)"),
+                         note=("real heartbeat-counted enrolled devices; infrastructure "
+                               "hosts (ESP32s, collector) excluded unless explicitly "
+                               "enrolled as test devices; localization UNAVAILABLE"
                                if live else "SIMULATED device layer")),
+            boards=self._boards_state() if live else None,
+            links=self._links_state() if live else None,
             room=dict(status=("OCCUPIED" if snap["state"] == "OCCUPIED"
                               else "VACANT" if snap["state"] in ("VACANT", "CONFIRMED_VACANT")
                               else "UNCERTAIN"),

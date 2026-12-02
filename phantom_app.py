@@ -1417,7 +1417,8 @@ class UnifiedApp(L9.Live9):
             return svc.set_mode(str(body.get("mode")), journal_path=journal)
         if op == "heartbeat":
             return svc.heartbeat(str(body.get("id")), dtype=body.get("type"),
-                                 ip=body.get("_client_ip"))
+                                 ip=body.get("_client_ip"),
+                                 enroll=bool(body.get("enroll")))
         return {"error": f"unknown classroom action {op!r}"}
 
     @staticmethod

@@ -41,6 +41,11 @@
     <option value="phone">phone</option>
     <option value="laptop">laptop</option>
   </select>
+  <label style="margin-top:10px;"><input type="checkbox" id="enroll" style="width:auto;display:inline;">
+    enroll as an explicit <b>test device on infrastructure hardware</b></label>
+  <div class="note">ESP32 boards and the collector computer are infrastructure and are
+    <b>excluded from the device count</b>. Check this box only if you are deliberately
+    enrolling the collector computer itself (e.g. this Mac) as a test device.</div>
   <button id="startBtn">Start heartbeats (consent)</button>
   <button id="stopBtn">Stop — remove me from the count</button>
   <div id="status">idle</div>
@@ -58,16 +63,19 @@ document.getElementById("dtype").value = localStorage.getItem("phantom_dtype") |
 async function beat() {
   const id = document.getElementById("did").value.trim();
   const type = document.getElementById("dtype").value;
+  const enroll = document.getElementById("enroll").checked;
   try {
     const r = await fetch("/api/classroom_heartbeat", {
       method: "POST",
       headers: {"Content-Type": "application/json", "X-Studio-Token": TOKEN},
-      body: JSON.stringify({id, type}),
+      body: JSON.stringify({id, type, enroll}),
     });
     const j = await r.json();
     statusEl.innerHTML = j.recorded
       ? `<span class="live">● counted</span> — heartbeat ${new Date().toLocaleTimeString()}`
-      : `error: ${j.error || "unknown"}`;
+      : (j.excluded
+          ? `excluded: ${j.role} — check “enroll as test device” to override`
+          : `error: ${j.error || "unknown"}`);
   } catch (e) {
     statusEl.textContent = "studio unreachable: " + e;
   }

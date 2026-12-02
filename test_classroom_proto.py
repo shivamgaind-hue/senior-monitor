@@ -1,5 +1,6 @@
 """Classroom prototype: tracker rules, device-sim separation, scenario discipline."""
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -232,3 +233,85 @@ def test_live_devices_heartbeat_lifecycle():
     assert eng.inventory(now=1000.0 + 100)[0]["status"] == "STALE"
     assert eng.counts(now=1000.0 + 100)["phones"] == 0   # stale != present
     assert eng.inventory(now=1000.0 + 400)[0]["status"] == "UNOBSERVED"
+
+
+def test_infra_excluded_unless_explicitly_enrolled():
+    eng = CP.LiveDeviceEngine()
+    # ESP32 boards and the collector computer are infrastructure, never devices
+    for ip in ("192.168.4.1", "192.168.4.2", "192.168.4.7", "192.168.4.10"):
+        r = eng.heartbeat("sneaky", dtype="phone", ip=ip, now=1000.0)
+        assert r["recorded"] is False and r["excluded"] == "infrastructure"
+    assert eng.counts(now=1001.0)["total"] == 0
+    excl = eng.excluded(now=1001.0)
+    assert len(excl) == 4 and all(e["attempts"] == 1 for e in excl)
+    # explicit owner enrollment overrides, flagged as an infra test device
+    r = eng.heartbeat("collector_mac", dtype="laptop", ip="192.168.4.10",
+                      now=1002.0, enroll=True)
+    assert r["recorded"] is True and r["enrolled_test_device"] is True
+    inv = eng.inventory(now=1003.0)
+    assert inv[0]["enrolled_test_device"] is True
+    assert eng.counts(now=1003.0)["laptops"] == 1
+
+
+def test_zone_estimator_method_and_unavailable_input():
+    import hdi_room
+    ze = CP.ZoneEstimator(hdi_room.classroom_default())
+    # no real multi-receiver RSSI on deployed firmware -> honest None
+    assert ze.estimate(None) is None
+    assert ze.estimate({}) is None
+    assert ze.estimate({"N2": -55}) is None            # one node can't centroid
+    # SIMULATED verification vector (method check only, not a measurement):
+    # strong near N2 (7.7, 0.3), weak elsewhere -> point near N2's corner
+    est = ze.estimate({"N2": -45, "N3": -80, "N4": -85, "N1": -88})
+    assert est is not None and est["n_nodes"] == 4
+    assert est["x"] > 4.0 and est["y"] < 5.0           # pulled toward N2
+
+
+def test_board3_listener_hmac_journal_and_rejection(tmp_path):
+    import phantom_wireless as W
+    key = bytes.fromhex("00" * 32)
+    lst = CP.Board3Listener(tmp_path / "b3.jsonl", bind="127.0.0.1", port=0,
+                            key=key).start()
+    try:
+        port = lst.bound_port
+        send = W.sender(key, ("127.0.0.1", port), "00:11:22:33:44:55")
+        for i in range(5):
+            send(1_000_000 + i * 500_000,
+                     [f"PHANTOM_LINKS_V1,0,{100 + i},0.31,{200 + 2 * i},0.27"])
+            time.sleep(0.03)
+        # wrong key -> HMAC tag mismatch -> counted bad, never delivered
+        bad_send = W.sender(b"\x01" * 32, ("127.0.0.1", port), "00:11:22:33:44:55")
+        bad_send(2_000_000, ["PHANTOM_LINKS_V1,0,999,0.5,999,0.5"])
+        deadline = time.time() + 3
+        while time.time() < deadline and (lst.received < 5 or lst.bad < 1):
+            time.sleep(0.05)
+        snap = lst.snapshot()
+        assert lst.received == 5 and lst.bad == 1 and lst.gaps == 0
+        assert snap["rate_hz"] > 0 and snap["last_record_fields"][0] == "0"
+        assert snap["last_addr"] == "127.0.0.1"
+        assert "UNVERIFIED" in snap["schema_note"]
+        lines = (tmp_path / "b3.jsonl").read_text().splitlines()
+        assert len(lines) == 5 and all("PHANTOM_LINKS_V1" in l for l in lines)
+    finally:
+        lst.stop()
+
+
+def test_live_state_reports_boards_and_links(tmp_path):
+    j = tmp_path / "events.jsonl"
+    _write_journal(j, 120)
+    svc = CP.ClassroomService()
+    svc.set_mode("live", journal_path=str(j))
+    try:
+        st = svc.state()
+        boards = {b["node"]: b for b in st["boards"]}
+        assert set(boards) == {"N1", "N2", "B3"}
+        assert boards["N1"]["role"] == "tx" and boards["N2"]["role"] == "rx"
+        assert "UNKNOWN" in boards["B3"]["firmware"]
+        links = {l["id"]: l for l in st["links"]}
+        assert links["N1->N2"]["used_for_inference"] is True
+        assert links["N1->B3"]["used_for_inference"] is False
+        assert "UNAVAILABLE" in st["devices"]["zone_estimation"]
+        assert st["devices"]["excluded_infra"] == []
+    finally:
+        svc.set_mode("replay")
+    assert svc.state()["boards"] is None
