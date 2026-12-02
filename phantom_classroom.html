@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PHANTOM — Classroom Intelligence (prototype)</title>
+<style>
+  :root { --bg:#0d1117; --panel:#161b22; --line:#30363d; --txt:#e6edf3;
+          --dim:#8b949e; --ok:#3fb950; --warn:#d29922; --bad:#f85149; --acc:#58a6ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--txt);
+         font:14px/1.45 -apple-system,"SF Pro Text",Helvetica,Arial,sans-serif; }
+  header { padding:10px 16px; border-bottom:1px solid var(--line); display:flex;
+           align-items:baseline; gap:12px; flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0; }
+  header .tag { font-size:11px; color:var(--dim); }
+  .wrap { display:grid; grid-template-columns: 340px 1fr 320px; gap:12px; padding:12px 16px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:8px;
+          padding:12px 14px; margin-bottom:12px; }
+  .card h2 { font-size:12px; text-transform:uppercase; letter-spacing:.06em;
+             color:var(--dim); margin:0 0 8px; }
+  .big { font-size:34px; font-weight:650; }
+  .row { display:flex; justify-content:space-between; padding:3px 0; }
+  .pill { display:inline-block; padding:2px 10px; border-radius:99px; font-size:12px;
+          font-weight:600; }
+  .pill.OCCUPIED { background:#123d22; color:var(--ok); }
+  .pill.VACANT,.pill.CONFIRMED_VACANT { background:#3d2a12; color:var(--warn); }
+  .pill.UNCERTAIN,.pill.UNKNOWN,.pill.VACANCY_PENDING { background:#2d333b; color:var(--dim); }
+  .pill.sim { background:#1f2d3d; color:var(--acc); }
+  .departed { background:#123d22; border:1px solid var(--ok); color:var(--ok);
+              border-radius:8px; padding:10px; text-align:center; font-weight:700;
+              display:none; }
+  canvas { width:100%; background:#0a0e14; border:1px solid var(--line); border-radius:8px; }
+  button { background:#21262d; color:var(--txt); border:1px solid var(--line);
+           border-radius:6px; padding:6px 10px; margin:2px 2px; cursor:pointer; font-size:12px; }
+  button:hover { border-color:var(--acc); }
+  button.active { background:#1f3d5d; border-color:var(--acc); }
+  .events { max-height:220px; overflow-y:auto; font-size:12px; }
+  .events div { padding:3px 0; border-bottom:1px solid #21262d; }
+  .ev-t { color:var(--dim); margin-right:6px; }
+  .dev { font-size:12px; padding:4px 0; border-bottom:1px solid #21262d; }
+  .dev .st { float:right; color:var(--dim); }
+  .dev .st.PRESENT { color:var(--ok); }
+  .stitched { color:var(--warn); font-size:11px; }
+  .src { font-size:11px; color:var(--dim); margin-top:6px; }
+  .probs { font-size:12px; color:var(--dim); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Classroom Intelligence</h1>
+  <span class="tag">Wi-Fi CSI prototype — real recorded CSI for humans; simulated device telemetry</span>
+  <span class="tag"><a href="/" style="color:var(--acc)">← Studio</a></span>
+</header>
+<div class="wrap">
+  <div>
+    <div class="card">
+      <h2>Room status</h2>
+      <div style="display:flex;align-items:center;gap:10px;">
+        <span id="roomStatus" class="pill UNKNOWN">…</span>
+        <span id="fsmState" style="color:var(--dim);font-size:12px;"></span>
+      </div>
+      <div id="departed" class="departed" style="margin-top:10px;">LAST PERSON DEPARTED</div>
+      <div class="src" id="vacancyNote"></div>
+    </div>
+    <div class="card">
+      <h2>Humans <span class="pill sim" style="background:#123d22;color:var(--ok)">REAL CSI</span></h2>
+      <div class="row"><span>Estimated count</span><span class="big" id="hCount">–</span></div>
+      <div class="row"><span>Confidence</span><span id="hConf">–</span></div>
+      <div class="row"><span>Motion (cls3)</span><span id="hCls3">–</span></div>
+      <div class="probs" id="hProbs"></div>
+      <div class="src" id="hSrc"></div>
+    </div>
+    <div class="card">
+      <h2>Devices <span class="pill sim">SIMULATED</span></h2>
+      <div class="row"><span>Phones</span><span class="big" id="dPhones">0</span></div>
+      <div class="row"><span>Laptops</span><span class="big" id="dLaptops">0</span></div>
+      <div class="src">Simulated heartbeats + RSSI localization. The dataset has no
+        device-specific observations; device counts never affect vacancy.</div>
+    </div>
+  </div>
+  <div>
+    <div class="card">
+      <h2>Classroom map</h2>
+      <canvas id="map" width="640" height="760"></canvas>
+      <div class="src">Squares: ESP32 N1–N4. Door: left edge. Circles: estimated device
+        positions (blue phone, purple laptop, ring = uncertainty). SIMULATED device layer.</div>
+    </div>
+    <div class="card">
+      <h2>Scenario (real recorded CSI, train partition)</h2>
+      <div id="scenBtns"></div>
+      <div class="src" id="scenInfo"></div>
+      <div style="margin-top:6px;">
+        <button id="btnPlay">⏸ Pause</button>
+        <button id="btnStep">Step ⏭</button>
+        <button id="btnReset">↺ Restart scenario</button>
+      </div>
+    </div>
+  </div>
+  <div>
+    <div class="card">
+      <h2>Entry / exit events</h2>
+      <div class="events" id="events"><div style="color:var(--dim)">none yet</div></div>
+    </div>
+    <div class="card">
+      <h2>Device controls <span class="pill sim">truth</span></h2>
+      <div class="src" style="margin-bottom:6px;">These change the simulator's ground truth,
+        never the model's predictions.</div>
+      <div id="devList"></div>
+    </div>
+  </div>
+</div>
+<script nonce="__TOKEN__">
+const TOKEN = "__TOKEN__";
+let playing = true;
+
+async function api(path, body) {
+  const opt = body ? {method:"POST", headers:{"Content-Type":"application/json",
+    "X-Studio-Token":TOKEN}, body:JSON.stringify(body)} : {headers:{"X-Studio-Token":TOKEN}};
+  const r = await fetch(path, opt);
+  return r.json();
+}
+
+const SCEN = [
+  ["empty","Empty classroom"], ["one-enters","One person enters"],
+  ["two-enter","Two people enter"], ["both-sit-still","Both sit still"],
+  ["one-leaves","One leaves, one stays"], ["everyone-leaves","Everyone leaves"],
+  ["devices-left-behind","Devices left behind"],
+];
+const btnBox = document.getElementById("scenBtns");
+for (const [id,label] of SCEN) {
+  const b = document.createElement("button");
+  b.textContent = label; b.id = "scen-"+id;
+  b.onclick = () => api("/api/classroom_scenario",{name:id}).then(render);
+  btnBox.appendChild(b);
+}
+document.getElementById("btnStep").onclick = () => api("/api/classroom_step",{}).then(render);
+document.getElementById("btnReset").onclick = () =>
+  api("/api/classroom_scenario",{name:current}).then(render);
+document.getElementById("btnPlay").onclick = () => {
+  playing = !playing;
+  document.getElementById("btnPlay").textContent = playing ? "⏸ Pause" : "▶ Play";
+};
+let current = "empty";
+
+function drawMap(st) {
+  const cv = document.getElementById("map"), ctx = cv.getContext("2d");
+  const W = cv.width, H = cv.height;
+  const sx = W / st.map.width_m, sy = H / st.map.length_m;
+  const X = x => x * sx, Y = y => H - y * sy;
+  ctx.clearRect(0,0,W,H);
+  ctx.strokeStyle = "#30363d"; ctx.lineWidth = 2;
+  ctx.strokeRect(2,2,W-4,H-4);
+  // entrance marker on left edge
+  ctx.fillStyle = "#d29922";
+  ctx.fillRect(0, Y(st.map.entrance.y)-22, 6, 44);
+  ctx.fillStyle = "#8b949e"; ctx.font = "11px sans-serif";
+  ctx.fillText("door", 10, Y(st.map.entrance.y)-26);
+  // receivers
+  for (const r of st.map.receivers) {
+    ctx.fillStyle = "#58a6ff";
+    ctx.fillRect(X(r.x)-5, Y(r.y)-5, 10, 10);
+    ctx.fillStyle = "#8b949e";
+    ctx.fillText(r.id, X(r.x)+8, Y(r.y)+4);
+  }
+  // devices (simulated)
+  for (const d of (st.devices.inventory||[])) {
+    if (!d.location) continue;
+    const {x,y,uncertainty_m} = d.location;
+    ctx.beginPath();
+    ctx.strokeStyle = "rgba(88,166,255,.35)";
+    ctx.arc(X(x), Y(y), (uncertainty_m||1)*sx, 0, 2*Math.PI); ctx.stroke();
+    ctx.beginPath();
+    ctx.fillStyle = d.type === "phone" ? "#58a6ff" : "#a371f7";
+    ctx.arc(X(x), Y(y), 6, 0, 2*Math.PI); ctx.fill();
+    ctx.fillStyle = "#e6edf3";
+    ctx.fillText(d.id, X(x)+9, Y(y)+4);
+  }
+}
+
+function render(st) {
+  if (!st || st.error) return;
+  current = st.scenario.name;
+  document.querySelectorAll("#scenBtns button").forEach(b =>
+    b.classList.toggle("active", b.id === "scen-"+current));
+  const rs = document.getElementById("roomStatus");
+  rs.textContent = st.room.status;
+  rs.className = "pill " + st.room.status;
+  document.getElementById("fsmState").textContent = "fsm: " + st.human.state;
+  document.getElementById("departed").style.display =
+    st.room.last_person_departed ? "block" : "none";
+  document.getElementById("vacancyNote").textContent =
+    st.room.vacancy_pending ? "vacancy pending — gathering consecutive empty evidence…" : "";
+  document.getElementById("hCount").textContent =
+    st.human.count === null ? "–" : st.human.count;
+  document.getElementById("hConf").textContent =
+    st.human.confidence == null ? "–" : (st.human.confidence*100).toFixed(1)+"%";
+  document.getElementById("hCls3").textContent = st.human.cls3 || "–";
+  document.getElementById("hProbs").textContent = st.human.count_probs ?
+    "P(0/1/2) = " + ["0","1","2"].map(k => (st.human.count_probs[k]??0).toFixed(2)).join(" / ") : "";
+  document.getElementById("hSrc").textContent = st.human.source;
+  document.getElementById("dPhones").textContent = st.devices.counts.phones;
+  document.getElementById("dLaptops").textContent = st.devices.counts.laptops;
+  const seg = st.scenario.segment;
+  document.getElementById("scenInfo").innerHTML =
+    (st.scenario.stitched ? "<span class='stitched'>⚠ stitched replay — segment boundaries are artificial, excluded from transition-performance claims.</span><br>" : "") +
+    (st.scenario.playing ? "playing" : "finished/paused") +
+    (seg ? ` · trial ${seg.trial_id} (${seg.label})` : " · end of scenario");
+  const ev = document.getElementById("events");
+  ev.innerHTML = st.events.length ? "" : "<div style='color:var(--dim)'>none yet</div>";
+  for (const e of [...st.events].reverse()) {
+    const d = document.createElement("div");
+    d.innerHTML = `<span class="ev-t">#${e.seq}</span><b>${e.event}</b> <span style="color:var(--dim)">${e.detail||""}</span>`;
+    ev.appendChild(d);
+  }
+  const dl = document.getElementById("devList");
+  dl.innerHTML = "";
+  for (const d of st.devices.inventory) {
+    const row = document.createElement("div");
+    row.className = "dev";
+    row.innerHTML = `${d.id} <span class="st ${d.status}">${d.status}</span><br>` +
+      `<span style="color:var(--dim)">${d.type}${d.location?` · (${d.location.x}, ${d.location.y}) ±${d.location.uncertainty_m}m · rx ${d.location.strongest_receiver}`:""}</span>`;
+    const mk = (label, fn) => { const b=document.createElement("button");
+      b.textContent=label; b.onclick=()=>fn().then(render); row.appendChild(b); };
+    mk("in room", ()=>api("/api/classroom_device",{id:d.id,action:"present",value:true}));
+    mk("out", ()=>api("/api/classroom_device",{id:d.id,action:"present",value:false}));
+    row.appendChild(document.createTextNode(" "));
+    mk(d.status==="PRESENT"?"silence":"wake",
+       ()=>api("/api/classroom_device",{id:d.id,action:"transmitting",value:d.status!=="PRESENT"}));
+    dl.appendChild(row);
+  }
+  drawMap(st);
+}
+
+async function loop() {
+  try { render(await api(playing ? "/api/classroom/state?step=1" : "/api/classroom/state")); }
+  catch (e) { /* studio restarting */ }
+  setTimeout(loop, 1500);
+}
+loop();
+</script>
+</body>
+</html>

@@ -24,7 +24,7 @@ import statistics
 import sys
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 
 import numpy as np
 
@@ -400,6 +400,9 @@ class UnifiedApp(L9.Live9):
         self.hdi_dir = Path(kw.pop("hdi_dir", HERE / "recordings" / "hdi"))
         self.hdi_registry = None
         self.hdi_room = None
+        # Classroom Intelligence prototype (Wi-Fi-only). Lazy: the dataset and
+        # activity-v1 bundle load on first /classroom use, never at boot.
+        self._classroom_svc = None
         # Active decision engine. All three modality pipelines always run (see
         # _compare_modalities); this selects which one is routed to the tracker,
         # automation, supervisor and history. Default is the combined engine:
@@ -1376,8 +1379,38 @@ class UnifiedApp(L9.Live9):
                 return self._trial_action(name[len("trial_"):], body)
             elif name.startswith("hdi_"):
                 return self._hdi_action(name[len("hdi_"):], body)
+            elif name.startswith("classroom_"):
+                return self._classroom_action(name[len("classroom_"):], body)
             else:
                 return super().action(name, body)
+
+    # ---------------------------------------------------------- classroom
+    def _classroom_service(self):
+        """Lazy ClassroomService: real recorded CSI + simulated device layer."""
+        if self._classroom_svc is None:
+            import classroom_proto
+            self._classroom_svc = classroom_proto.ClassroomService()
+            self._classroom_svc.set_scenario("empty")
+        return self._classroom_svc
+
+    def classroom_state(self, step=False):
+        svc = self._classroom_service()
+        if step:
+            svc.playing = True
+            return svc.step()
+        return svc.state()
+
+    def _classroom_action(self, op, body):
+        svc = self._classroom_service()
+        if op == "scenario":
+            return svc.set_scenario(str(body.get("name", "empty")))
+        if op == "step":
+            return svc.step()
+        if op == "device":
+            return svc.device_control(str(body.get("id")), str(body.get("action")),
+                                      value=body.get("value"), x=body.get("x"),
+                                      y=body.get("y"))
+        return {"error": f"unknown classroom action {op!r}"}
 
     def explain(self):
         """Computes comprehensive deep explainability metrics for current decision window."""
@@ -1797,6 +1830,19 @@ def app_handler(app: UnifiedApp, token: str, html_path: Path):
             if clean_path == "/api/hdi/state":
                 try:
                     return self.send(200, app._hdi_state())
+                except Exception as exc:
+                    return self.send(409, {"error": str(exc)})
+            if clean_path == "/classroom":
+                try:
+                    html = html_path.with_name("phantom_classroom.html").read_text(encoding="utf-8")
+                    return self.send(200, html.replace("__TOKEN__", token), "text/html")
+                except Exception as exc:
+                    return self.send(500, {"error": f"Failed reading classroom page: {exc}"})
+            if clean_path == "/api/classroom/state":
+                try:
+                    qs = parse_qs(urlparse(self.path).query)
+                    step = qs.get("step", [""])[0] in ("1", "true")
+                    return self.send(200, app.classroom_state(step=step))
                 except Exception as exc:
                     return self.send(409, {"error": str(exc)})
             if clean_path == "/wifi.js":

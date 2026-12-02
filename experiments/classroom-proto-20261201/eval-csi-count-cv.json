@@ -1,0 +1,47 @@
+{
+ "schema": "phantom-classroom-eval-v1",
+ "created_utc": "2026-12-02T01:55:35Z",
+ "evaluation": "grouped trial-level CV on TRAIN partition only (GroupKFold by trial)",
+ "frozen_test_touched": false,
+ "pipeline": "CSI-only: common_mode+pca+norm_amp (activity-v1 reps), StandardScaler + logreg refit per fold",
+ "n_windows": 881,
+ "n_trials": 54,
+ "n_splits": 3,
+ "count": {
+  "classes": [
+   "0",
+   "1",
+   "2"
+  ],
+  "accuracy": 0.9694,
+  "macro_f1": 0.9392,
+  "mae": 0.0409,
+  "confusion_matrix": [
+   [
+    34,
+    0,
+    2
+   ],
+   [
+    0,
+    562,
+    11
+   ],
+   [
+    7,
+    7,
+    258
+   ]
+  ]
+ },
+ "occ": {
+  "balanced_note": "EMPTY vs OCCUPIED",
+  "accuracy": 0.9932,
+  "macro_f1": 0.9587
+ },
+ "caveats": [
+  "PCA context reused from the shipped bundle (fit on full train split; identical across folds, mildly optimistic).",
+  "Window-level metrics; occupancy decisions in the app add temporal hysteresis on top.",
+  "Train partition only: two-person and transition classes have no frozen-test coverage."
+ ]
+}
