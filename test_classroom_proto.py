@@ -296,6 +296,49 @@ def test_board3_listener_hmac_journal_and_rejection(tmp_path):
         lst.stop()
 
 
+def test_live_source_atomic_append_and_self_heal(tmp_path):
+    j = tmp_path / "events.jsonl"
+    _write_journal(j, 120)
+    # a malformed csi_packet (no host_ns, truncated payload) must be skipped,
+    # never half-appended (2026-12-02 wedge: t/z divergence -> np.interp error)
+    with open(j, "a") as fh:
+        fh.write(json.dumps({"kind": "csi_packet",
+                             "payload": {"raw_hex": "abcd"}}) + "\n")
+    src = CP.LiveCsiSource(j)
+    w = src.poll_window()
+    assert w is not None and w["z"] is not None
+    assert len(src._t) == len(src._z) and src.skipped_bad >= 1
+    # forced divergence self-heals instead of raising "fp and xp" forever
+    import numpy as np
+    src._t = np.append(src._t, src._t[-1] + 5e7)
+    w2 = src.poll_window()
+    assert len(src._t) == len(src._z)
+    assert getattr(src, "resyncs", 0) >= 1
+
+
+def test_live_state_exposes_inference_counter_series_and_truth(tmp_path):
+    j = tmp_path / "events.jsonl"
+    _write_journal(j, 200)
+    svc = CP.ClassroomService()
+    svc.set_mode("live", journal_path=str(j))
+    try:
+        for _ in range(3):
+            svc.step()
+        st = svc.state()
+        assert st["live"]["infer_count"] >= 1
+        lp = st["live"]["last_prediction"]
+        assert lp and lp["n"] == st["live"]["infer_count"] and "wall_utc" in lp
+        ser = st["live"]["csi_series"]
+        assert ser and len(ser["amp"]) == 90 and len(ser["motion"]) == 90
+        assert any(v is not None for v in ser["amp"])
+        r = svc.mark_truth("experiment: empty_room start")
+        assert r["recorded"] is True
+        kinds = [json.loads(l).get("kind") for l in open(svc.pred_log_path)]
+        assert "truth" in kinds and "prediction" in kinds
+    finally:
+        svc.set_mode("replay")
+
+
 def test_live_state_reports_boards_and_links(tmp_path):
     j = tmp_path / "events.jsonl"
     _write_journal(j, 120)

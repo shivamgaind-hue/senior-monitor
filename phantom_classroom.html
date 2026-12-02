@@ -56,6 +56,7 @@
   </span>
   <span class="tag"><a href="/" style="color:var(--acc)">← Studio</a></span>
 </header>
+<div id="errBanner" style="display:none;background:#5a1d1d;color:#ffd6d6;padding:10px 14px;border-radius:8px;margin:10px 20px 0;font-size:13px;"></div>
 <div class="wrap">
   <div>
     <div class="card">
@@ -108,6 +109,10 @@
         CRC-verified decoder, inferred by the unchanged activity-v1 csi:count
         model. Replay and simulation are fully disabled.</div>
       <div class="src" id="predLog"></div>
+      <div class="src" id="predMeta" style="margin-top:6px;font-weight:600;"></div>
+      <canvas id="csiGraph" width="640" height="170" style="width:100%;margin-top:6px;background:#0d1117;border:1px solid #30363d;border-radius:8px;"></canvas>
+      <div class="src" style="font-size:11px;color:var(--dim)">cyan: mean CSI amplitude per second (live, decoded packets) ·
+        orange: motion intensity (temporal std) · gaps are missing data, never interpolated</div>
     </div>
     <div class="card" id="hwCard" style="display:none;">
       <h2>Hardware — 3 boards <span class="pill sim" style="background:#123d22;color:var(--ok)">HMAC-VERIFIED</span></h2>
@@ -344,9 +349,65 @@ function render(st) {
   drawMap(st);
 }
 
+function drawCsiGraph(series) {
+  const cv = document.getElementById("csiGraph");
+  const ctx = cv.getContext("2d");
+  const W = cv.width, H = cv.height;
+  ctx.clearRect(0, 0, W, H);
+  if (!series || !series.amp) { return; }
+  const n = series.amp.length;
+  const xs = i => (i + 0.5) * (W / n);
+  const draw = (arr, color, maxV) => {
+    ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath();
+    let pen = false;
+    for (let i = 0; i < n; i++) {
+      const v = arr[i];
+      if (v == null) { pen = false; continue; }
+      const y = H - 8 - (Math.min(v, maxV) / maxV) * (H - 26);
+      if (!pen) { ctx.moveTo(xs(i), y); pen = true; }
+      else ctx.lineTo(xs(i), y);
+    }
+    ctx.stroke();
+  };
+  const ampMax = Math.max(25, ...series.amp.filter(v => v != null)) * 1.15;
+  const motMax = Math.max(8, ...series.motion.filter(v => v != null)) * 1.15;
+  draw(series.amp, "#39c5cf", ampMax);
+  draw(series.motion, "#e8912d", motMax);
+  ctx.fillStyle = "#39c5cf"; ctx.font = "10px system-ui";
+  ctx.fillText(`amp max ${ampMax.toFixed(0)}`, 8, 12);
+  ctx.fillStyle = "#e8912d";
+  ctx.fillText(`motion max ${motMax.toFixed(1)}`, 100, 12);
+  ctx.fillStyle = "#8b949e";
+  ctx.fillText("← 90 s ago", 8, H - 4);
+  ctx.fillText("now →", W - 52, H - 4);
+}
+
 async function loop() {
-  try { render(await api(playing ? "/api/classroom/state?step=1" : "/api/classroom/state")); }
-  catch (e) { /* studio restarting */ }
+  const banner = document.getElementById("errBanner");
+  try {
+    const st = await api(playing ? "/api/classroom/state?step=1" : "/api/classroom/state");
+    if (st && st.error) {
+      banner.style.display = "block";
+      banner.textContent = "LIVE STATE ERROR (display frozen at last good frame): " + st.error;
+    } else {
+      banner.style.display = "none";
+      render(st);
+      if (st.mode === "live" && st.live) {
+        const lp = st.live.last_prediction;
+        const meta = document.getElementById("predMeta");
+        if (lp) {
+          const age = Math.max(0, Date.now() / 1000 - lp.epoch_s);
+          meta.textContent = `inference #${st.live.infer_count} · last window ${lp.wall_utc} (${age.toFixed(0)} s ago)` +
+            (age > 6 ? " — PREDICTIONS STALLED" : "");
+          meta.style.color = age > 6 ? "#ff7b72" : "var(--dim)";
+        }
+        drawCsiGraph(st.live.csi_series);
+      }
+    }
+  } catch (e) {
+    banner.style.display = "block";
+    banner.textContent = "studio unreachable — display frozen at last good frame (" + e + ")";
+  }
   setTimeout(loop, 1500);
 }
 loop();

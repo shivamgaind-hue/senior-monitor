@@ -372,19 +372,20 @@ class LiveCsiSource:
     """
 
     HOP_S = 2.0
+    KEEP = 6000                     # ~5 min at 20 Hz; bounds every poll's cost
 
     def __init__(self, journal_path):
         self.journal = Path(journal_path)
         self._offset = 0
         self._t = np.empty(0, dtype=np.float64)
         self._z = np.empty((0, 56), dtype=np.complex64)
-        self._next_emit = None
+        self._last_emit_t = None    # center t_ns of the latest emitted window
         self.skipped_bad = 0
 
     def _append_new(self):
         if not self.journal.is_file():
             return 0
-        n = 0
+        ts, zs = [], []
         with open(self.journal) as fh:
             fh.seek(self._offset)
             for line in fh:
@@ -392,21 +393,76 @@ class LiveCsiSource:
                     continue
                 try:
                     p = json.loads(line)["payload"]
-                except (json.JSONDecodeError, KeyError):
-                    continue
-                z, _rssi, ok = _decode_csi_z(p.get("raw_hex", ""))
-                if not ok:
+                    z, _rssi, ok = _decode_csi_z(p.get("raw_hex", ""))
+                    if not ok:
+                        self.skipped_bad += 1
+                        continue
+                    t = np.float64(p["host_ns"])
+                    if getattr(z, "shape", None) != (56,):
+                        self.skipped_bad += 1
+                        continue
+                except (json.JSONDecodeError, KeyError, TypeError, ValueError):
                     self.skipped_bad += 1
                     continue
-                self._t = np.append(self._t, np.float64(p["host_ns"]))
-                self._z = np.vstack([self._z, z])
-                n += 1
+                ts.append(t)
+                zs.append(z)
             self._offset = fh.tell()
-        return n
+        # Atomic append: t and z grow together or not at all (2026-12-02:
+        # a mid-loop exception wedged the live service into permanent
+        # np.interp "fp and xp" errors; the page then silently froze).
+        if ts:
+            self._t = np.concatenate([self._t, np.asarray(ts, dtype=np.float64)])
+            self._z = np.vstack([self._z, np.stack(zs)])
+        return len(ts)
+
+    def _resync(self):
+        """Self-heal a t/z length mismatch (defense in depth)."""
+        if len(self._t) != len(self._z):
+            n = min(len(self._t), len(self._z))
+            self._t, self._z = self._t[:n], self._z[:n]
+            self.resyncs = getattr(self, "resyncs", 0) + 1
+
+    def series(self, bins=90, bin_s=1.0):
+        """Recent live signal for the dashboard: per-`bin_s` second mean CSI
+        amplitude and temporal std (motion intensity), so the operator can
+        verify with their own eyes that the input responds to movement.
+        Empty bins (gaps) are null, never interpolated into fake content."""
+        self._resync()
+        if len(self._t) < 40:
+            return None
+        amp = np.abs(self._z).astype(np.float32)
+        t = self._t
+        t_end = t[-1]
+        t0 = t_end - bins * bin_s * 1e9
+        out_amp, out_motion, out_cov = [], [], []
+        for b in range(bins):
+            a = t0 + b * bin_s * 1e9
+            m = (t >= a) & (t < a + bin_s * 1e9)
+            cnt = int(m.sum())
+            if cnt < 8:                      # <40% of the 20 Hz grid: gap
+                out_amp.append(None); out_motion.append(None); out_cov.append(0.0)
+                continue
+            w = amp[m]
+            out_amp.append(round(float(w.mean()), 3))
+            out_motion.append(round(float(w.std(axis=0).mean()), 3))
+            out_cov.append(round(cnt / (bin_s * FS), 3))
+        return dict(bin_s=bin_s, amp=out_amp, motion=out_motion,
+                    coverage=out_cov, latest_t_ns=int(t_end))
+
+    def _trim(self):
+        if len(self._t) > self.KEEP:
+            self._t = self._t[-self.KEEP:]
+            self._z = self._z[-self.KEEP:]
 
     def poll_window(self):
-        """Next live window dict(t_ns, z, rate_hz, live=True) or None."""
+        """Latest complete live-edge window, or None until a hop (2 s) of new
+        data exists. LIVE means live: only the newest window is emitted (no
+        backlog replay), and the grid is built over the trimmed tail only.
+        (2026-12-02: the previous whole-journal re-grid cost ~2 s per poll
+        and starved the stepper thread once the journal reached ~1 h.)"""
         self._append_new()
+        self._resync()
+        self._trim()
         if len(self._t) < 24:
             return None
         grid, gz, mask = trial_grid(self._z, self._t)
@@ -416,18 +472,18 @@ class LiveCsiSource:
         n = len(grid)
         if n < w:
             return None
-        if self._next_emit is None:
-            self._next_emit = n - w          # first window as soon as full
-        if self._next_emit + w > n:
-            return None                      # wait for more samples
-        s = self._next_emit
-        self._next_emit = s + int(self.HOP_S * FS)
+        s = n - w
+        center = grid[s + w // 2]
+        if self._last_emit_t is not None and \
+                center < self._last_emit_t + self.HOP_S * 1e9:
+            return None                      # wait for one hop of new data
+        self._last_emit_t = center
         m = mask[s:s + w]
         if m.mean() < 0.9:
-            return dict(t_ns=int(grid[s + w // 2]), z=None, rate_hz=0.0,
+            return dict(t_ns=int(center), z=None, rate_hz=0.0,
                         live=True, coverage=float(m.mean()))
         rate = float(w / ((grid[s + w - 1] - grid[s]) / 1e9)) if grid[s + w - 1] > grid[s] else 0.0
-        return dict(t_ns=int(grid[s + w // 2]), z=gz[s:s + w],
+        return dict(t_ns=int(center), z=gz[s:s + w],
                     rate_hz=round(rate, 1), live=True,
                     coverage=float(m.mean()))
 
@@ -802,6 +858,10 @@ class ClassroomService:
         self.live_quality = None
         self._pred_fh = None
         self.pred_log_path = None
+        self._infer_count = 0            # windows actually inferred this live session
+        self._last_pred = None           # dict(t_ns, wall_utc) of latest prediction
+        self._lock = threading.RLock()
+        self._stepper = None             # background live stepper thread
         # hardware panels (live only)
         self.zone_estimator = ZoneEstimator(self.room)
         self.board_health = None         # BoardHealth
@@ -854,8 +914,17 @@ class ClassroomService:
             except Exception as exc:                     # never block live mode
                 self.board3 = None
                 self._log_prediction(dict(event="board3_listener_failed", error=str(exc)))
+            # Server-side stepping: physical inference must not depend on a
+            # browser tab polling (background tabs throttle timers and froze
+            # predictions on 2026-12-02). The thread emits as windows arrive.
+            self._stepper = threading.Thread(target=self._step_loop, daemon=True,
+                                             name="classroom-live-stepper")
+            self._stepper.start()
         else:
             self.mode = "replay"
+            stepper, self._stepper = self._stepper, None
+            if stepper:
+                stepper.join(timeout=2)
             self.live = None
             if self.board3:
                 self.board3.stop()
@@ -867,6 +936,17 @@ class ClassroomService:
                 self._pred_fh = None
             self.set_scenario("empty")
         return self.state()
+
+    def _step_loop(self):
+        """Drive live inference server-side (~2 Hz poll; emit-on-arrival)."""
+        while self.mode == "live" and self._stepper is not None \
+                and threading.current_thread() is self._stepper:
+            try:
+                with self._lock:
+                    self._step_live()
+            except Exception:
+                pass                            # state endpoint surfaces errors
+            time.sleep(0.5)
 
     def _log_prediction(self, rec):
         if self._pred_fh:
@@ -929,18 +1009,19 @@ class ClassroomService:
     def step(self):
         """Advance one 4 s window (2 s hop). Idempotent when paused/finished."""
         self._ensure()
-        if self.mode == "live":
-            return self._step_live()
-        if not self.playing:
+        with self._lock:
+            if self.mode == "live":
+                return self._step_live()
+            if not self.playing:
+                return self.state()
+            w = self._next_window()
+            if w is None:
+                self.playing = False
+                return self.state()
+            self.last_est = self._model.infer(w["z"])
+            self.tracker.update(self.last_est)
+            self.devsim.tick()
             return self.state()
-        w = self._next_window()
-        if w is None:
-            self.playing = False
-            return self.state()
-        self.last_est = self._model.infer(w["z"])
-        self.tracker.update(self.last_est)
-        self.devsim.tick()
-        return self.state()
 
     def _step_live(self):
         """Consume the next available live window; no-op when none arrived."""
@@ -955,12 +1036,28 @@ class ClassroomService:
             return self.state()
         self.last_est = self._model.infer(w["z"])
         snap = self.tracker.update(self.last_est)
+        self._infer_count += 1
+        self._last_pred = dict(t_ns=w["t_ns"],
+                               wall_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                               epoch_s=round(time.time(), 3),
+                               n=self._infer_count)
         self._log_prediction(dict(
             kind="prediction", t_ns=w["t_ns"], quality=self.live_quality,
+            n=self._infer_count,
             count=self.last_est.get("count"), count_probs=self.last_est.get("count_probs"),
             count_conf=self.last_est.get("count_conf"), cls3=self.last_est.get("cls3"),
             tracker_state=(snap or self.tracker.snapshot())["state"]))
         return self.state()
+
+    def mark_truth(self, label):
+        """Operator ground-truth marker for physical experiments: journaled
+        alongside predictions (separate kind, never merged into model output)
+        so prediction-vs-truth scoring happens offline."""
+        if self.mode != "live":
+            raise RuntimeError("truth markers only exist in physical LIVE mode")
+        rec = dict(kind="truth", label=str(label))
+        self._log_prediction(rec)
+        return dict(recorded=True, **{k: rec[k] for k in ("kind", "label")})
 
     def device_control(self, did, action, **kw):
         """UI control: changes simulator truth, never predictions. REPLAY only."""
@@ -1049,6 +1146,10 @@ class ClassroomService:
         ]
 
     def state(self):
+        with self._lock:
+            return self._state_locked()
+
+    def _state_locked(self):
         snap = self.tracker.snapshot()
         live = self.mode == "live"
         if live:
@@ -1072,7 +1173,10 @@ class ClassroomService:
                           playing=self.playing),
             live=(dict(quality=self.live_quality,
                        predictions_log=str(self.pred_log_path) if self.pred_log_path else None,
-                       journal=str(self.live.journal) if self.live else None) if live else None),
+                       journal=str(self.live.journal) if self.live else None,
+                       infer_count=self._infer_count,
+                       last_prediction=self._last_pred,
+                       csi_series=(self.live.series() if self.live else None)) if live else None),
             human=dict(
                 count=snap["count"],
                 count_probs=(self.last_est or {}).get("count_probs"),

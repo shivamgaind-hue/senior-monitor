@@ -1419,6 +1419,8 @@ class UnifiedApp(L9.Live9):
             return svc.heartbeat(str(body.get("id")), dtype=body.get("type"),
                                  ip=body.get("_client_ip"),
                                  enroll=bool(body.get("enroll")))
+        if op == "mark":
+            return svc.mark_truth(str(body.get("label")))
         return {"error": f"unknown classroom action {op!r}"}
 
     @staticmethod
