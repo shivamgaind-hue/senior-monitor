@@ -1767,7 +1767,7 @@ class UnifiedApp(L9.Live9):
         return base
 
 
-def app_handler(app: UnifiedApp, token: str, html_path: Path):
+def app_handler(app: UnifiedApp, token: str, html_path: Path, allow_lan=False):
     """Robust HTTP RequestHandler for the Unified 8-page Application."""
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
@@ -1794,7 +1794,19 @@ def app_handler(app: UnifiedApp, token: str, html_path: Path):
 
         def allowed_host(self):
             host = self.headers.get("Host", "").split(":")[0]
-            return host in {"127.0.0.1", "localhost", "0.0.0.0"}
+            if host in {"127.0.0.1", "localhost", "0.0.0.0"}:
+                return True
+            # LAN access (e.g. devices on the closed PHANTOM-LOCAL AP) is only
+            # accepted when the operator explicitly bound the server to a LAN
+            # interface with --bind; the studio token still gates all writes.
+            if allow_lan:
+                import ipaddress
+                try:
+                    ip = ipaddress.ip_address(host)
+                    return ip.is_private or ip.is_link_local
+                except ValueError:
+                    return host.endswith(".local")
+            return False
 
         def do_HEAD(self):
             self.do_GET()
@@ -1957,6 +1969,10 @@ def main():
     p.add_argument("--environment-profile", type=Path, help="Separate environment metadata; does not modify model calibration")
     p.add_argument("--data", type=Path, help="Environment-specific calibration and event storage")
     p.add_argument("--http-port", type=int, default=8776, help="Port to serve the unified studio app")
+    p.add_argument("--bind", default="127.0.0.1",
+                   help="Bind address (default localhost). Use 0.0.0.0 to also serve "
+                        "devices on the LAN/PHANTOM-LOCAL; Host-header validation then "
+                        "accepts private/link-local addresses and writes stay token-gated.")
     p.add_argument("--sessions", type=Path, default=HERE / "experiments" / "live-sessions",
                    help="Folder for continuous LIVE decision recordings")
     p.add_argument("--trials-dir", type=Path,
@@ -2006,7 +2022,9 @@ def main():
     token = secrets.token_hex(24)
     html_file = HERE / "phantom_app.html"
 
-    server = ThreadingHTTPServer(("127.0.0.1", args.http_port), app_handler(app, token, html_file))
+    server = ThreadingHTTPServer(
+        (args.bind, args.http_port),
+        app_handler(app, token, html_file, allow_lan=(args.bind != "127.0.0.1")))
     server.daemon_threads = True
 
     def stop(*_):
@@ -2015,6 +2033,16 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     app.launch()
     print(f"PHANTOM Unified Studio: http://127.0.0.1:{args.http_port} (Mode: {app.mode}, Token: {token[:8]}...)", flush=True)
+    if args.bind != "127.0.0.1":
+        try:
+            import subprocess as _sp
+            lan_ip = _sp.run(["ipconfig", "getifaddr", "en0"], capture_output=True,
+                             text=True, timeout=2).stdout.strip() or None
+        except Exception:
+            lan_ip = None
+        if lan_ip:
+            print(f"LAN access enabled: http://{lan_ip}:{args.http_port}/classroom-device "
+                  f"(device heartbeats) - writes remain token-gated", flush=True)
 
     try:
         server.serve_forever()
