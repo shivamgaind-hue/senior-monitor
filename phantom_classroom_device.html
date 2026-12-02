@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PHANTOM — Device heartbeat</title>
+<style>
+  body { margin:0; background:#0d1117; color:#e6edf3; padding:24px;
+         font:16px/1.5 -apple-system,"SF Pro Text",Helvetica,Arial,sans-serif;
+         max-width:520px; }
+  .card { background:#161b22; border:1px solid #30363d; border-radius:10px;
+          padding:18px; margin-bottom:14px; }
+  h1 { font-size:20px; margin:0 0 6px; }
+  label { display:block; margin:10px 0 4px; color:#8b949e; font-size:13px; }
+  input, select { width:100%; padding:10px; border-radius:8px; border:1px solid #30363d;
+                  background:#0d1117; color:#e6edf3; font-size:16px; }
+  button { width:100%; padding:12px; margin-top:14px; border-radius:8px; border:0;
+           font-size:16px; font-weight:700; cursor:pointer; }
+  #startBtn { background:#238636; color:#fff; }
+  #stopBtn { background:#da3633; color:#fff; display:none; }
+  #status { font-size:14px; color:#8b949e; margin-top:10px; }
+  .live { color:#3fb950; font-weight:700; }
+  .note { font-size:13px; color:#8b949e; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>PHANTOM device heartbeat</h1>
+  <div class="note">Opening this page and pressing <b>Start</b> is your explicit
+  consent for this device to be counted in the PHANTOM classroom prototype
+  while it is connected to PHANTOM-LOCAL. Only your chosen pseudonymous id,
+  device type, and heartbeat times are recorded. No location is estimated
+  (localization is UNAVAILABLE in this build). Press <b>Stop</b> or close the
+  page at any time and you disappear from the count within 45 seconds.</div>
+</div>
+<div class="card">
+  <label for="did">Pseudonymous device id (from enrollment)</label>
+  <input id="did" placeholder="e.g. shivam_iphone" autocomplete="off">
+  <label for="dtype">Device type</label>
+  <select id="dtype">
+    <option value="phone">phone</option>
+    <option value="laptop">laptop</option>
+  </select>
+  <button id="startBtn">Start heartbeats (consent)</button>
+  <button id="stopBtn">Stop — remove me from the count</button>
+  <div id="status">idle</div>
+</div>
+<script nonce="__TOKEN__">
+const TOKEN = "__TOKEN__";
+let timer = null;
+const statusEl = document.getElementById("status");
+const startBtn = document.getElementById("startBtn");
+const stopBtn = document.getElementById("stopBtn");
+// restore id from this browser only (local convenience, never sent elsewhere)
+document.getElementById("did").value = localStorage.getItem("phantom_did") || "";
+document.getElementById("dtype").value = localStorage.getItem("phantom_dtype") || "phone";
+
+async function beat() {
+  const id = document.getElementById("did").value.trim();
+  const type = document.getElementById("dtype").value;
+  try {
+    const r = await fetch("/api/classroom_heartbeat", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-Studio-Token": TOKEN},
+      body: JSON.stringify({id, type}),
+    });
+    const j = await r.json();
+    statusEl.innerHTML = j.recorded
+      ? `<span class="live">● counted</span> — heartbeat ${new Date().toLocaleTimeString()}`
+      : `error: ${j.error || "unknown"}`;
+  } catch (e) {
+    statusEl.textContent = "studio unreachable: " + e;
+  }
+}
+
+startBtn.onclick = () => {
+  const id = document.getElementById("did").value.trim();
+  if (!id) { statusEl.textContent = "enter a device id first"; return; }
+  localStorage.setItem("phantom_did", id);
+  localStorage.setItem("phantom_dtype", document.getElementById("dtype").value);
+  startBtn.style.display = "none"; stopBtn.style.display = "block";
+  beat();
+  timer = setInterval(beat, 10000);
+};
+stopBtn.onclick = () => {
+  clearInterval(timer); timer = null;
+  startBtn.style.display = "block"; stopBtn.style.display = "none";
+  statusEl.textContent = "stopped — you drop out of the count within 45 s";
+};
+</script>
+</body>
+</html>

@@ -1410,7 +1410,25 @@ class UnifiedApp(L9.Live9):
             return svc.device_control(str(body.get("id")), str(body.get("action")),
                                       value=body.get("value"), x=body.get("x"),
                                       y=body.get("y"))
+        if op == "mode":
+            journal = body.get("journal")
+            if not journal and str(body.get("mode")) == "live":
+                journal = self._classroom_live_journal()
+            return svc.set_mode(str(body.get("mode")), journal_path=journal)
+        if op == "heartbeat":
+            return svc.heartbeat(str(body.get("id")), dtype=body.get("type"),
+                                 ip=body.get("_client_ip"))
         return {"error": f"unknown classroom action {op!r}"}
+
+    @staticmethod
+    def _classroom_live_journal():
+        """Active wireless acquisition's CSI journal (stamped by the collector)."""
+        profile = HERE / "environments" / "classroom" / "profile.json"
+        acq = json.loads(profile.read_text()).get("active_acquisition")
+        if not acq:
+            raise FileNotFoundError("no active acquisition in classroom profile")
+        journal = HERE / acq / "radar2" / "events.jsonl"
+        return str(journal)
 
     def explain(self):
         """Computes comprehensive deep explainability metrics for current decision window."""
@@ -1838,6 +1856,12 @@ def app_handler(app: UnifiedApp, token: str, html_path: Path):
                     return self.send(200, html.replace("__TOKEN__", token), "text/html")
                 except Exception as exc:
                     return self.send(500, {"error": f"Failed reading classroom page: {exc}"})
+            if clean_path == "/classroom-device":
+                try:
+                    html = html_path.with_name("phantom_classroom_device.html").read_text(encoding="utf-8")
+                    return self.send(200, html.replace("__TOKEN__", token), "text/html")
+                except Exception as exc:
+                    return self.send(500, {"error": f"Failed reading classroom device page: {exc}"})
             if clean_path == "/api/classroom/state":
                 try:
                     qs = parse_qs(urlparse(self.path).query)
@@ -1899,6 +1923,10 @@ def app_handler(app: UnifiedApp, token: str, html_path: Path):
                     raise ValueError("Invalid payload size")
                 body = json.loads(self.rfile.read(length)) if length > 0 else {}
                 action_name = clean_path[5:]
+                # client ip is recorded for classroom device heartbeats only
+                # (proof the device is on the PHANTOM-LOCAL subnet)
+                if action_name == "classroom_heartbeat":
+                    body["_client_ip"] = self.client_address[0]
                 res = app.action(action_name, body)
                 return self.send(200, res)
             except Exception as exc:

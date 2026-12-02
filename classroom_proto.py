@@ -14,6 +14,14 @@ and is kept strictly separate from the real CSI predictions.
 Conventions: predictions are never ground truth; stitched scenario
 boundaries are marked; the frozen classroom test partition is never used
 (interactive scenarios draw from train trials only).
+
+PHYSICAL LIVE mode (2026-12-02): tails the wireless collector's journal
+(HMAC-verified UDP telemetry from the ESP32 TX/RX pair), decodes CSI with
+the same CRC-verified decoder as the offline pipeline, and runs the same
+HumanModel + tracker on live windows. Replay and ALL simulated inputs are
+disabled in live mode. Real device counting uses consenting, enrolled
+devices that heartbeat over PHANTOM-LOCAL; device localization is reported
+UNAVAILABLE until real multi-receiver RSSI measurements exist.
 """
 from __future__ import annotations
 
@@ -25,6 +33,7 @@ from pathlib import Path
 import numpy as np
 
 from phantom_activity_model import ActivityModel
+from phantom_classroom_dataset import _decode_csi_z
 from phantom_rep_study_classroom import trial_grid, iter_windows
 import hdi_room
 
@@ -346,6 +355,129 @@ class DeviceSim:
                     total=len(present), simulated=True)
 
 
+# ---------------------------------------------------------------- live CSI (PHYSICAL)
+
+
+class LiveCsiSource:
+    """Tails the wireless collector journal and assembles live 4 s windows.
+
+    The collector journals only HMAC-verified datagrams (bad tags are dropped
+    upstream), and every CSI line is re-checked here with the CRC-verified
+    decoder shared with the offline pipeline. Bad lines are skipped, never
+    inferred. Window = 80 samples on the 20 Hz grid (4 s), emitted every
+    2 s (50% hop); a window requires >= 90% grid coverage.
+    """
+
+    HOP_S = 2.0
+
+    def __init__(self, journal_path):
+        self.journal = Path(journal_path)
+        self._offset = 0
+        self._t = np.empty(0, dtype=np.float64)
+        self._z = np.empty((0, 56), dtype=np.complex64)
+        self._next_emit = None
+        self.skipped_bad = 0
+
+    def _append_new(self):
+        if not self.journal.is_file():
+            return 0
+        n = 0
+        with open(self.journal) as fh:
+            fh.seek(self._offset)
+            for line in fh:
+                if '"csi_packet"' not in line:
+                    continue
+                try:
+                    p = json.loads(line)["payload"]
+                except (json.JSONDecodeError, KeyError):
+                    continue
+                z, _rssi, ok = _decode_csi_z(p.get("raw_hex", ""))
+                if not ok:
+                    self.skipped_bad += 1
+                    continue
+                self._t = np.append(self._t, np.float64(p["host_ns"]))
+                self._z = np.vstack([self._z, z])
+                n += 1
+            self._offset = fh.tell()
+        return n
+
+    def poll_window(self):
+        """Next live window dict(t_ns, z, rate_hz, live=True) or None."""
+        self._append_new()
+        if len(self._t) < 24:
+            return None
+        grid, gz, mask = trial_grid(self._z, self._t)
+        if grid is None:
+            return None
+        w = int(WIN_S * FS)
+        n = len(grid)
+        if n < w:
+            return None
+        if self._next_emit is None:
+            self._next_emit = n - w          # first window as soon as full
+        if self._next_emit + w > n:
+            return None                      # wait for more samples
+        s = self._next_emit
+        self._next_emit = s + int(self.HOP_S * FS)
+        m = mask[s:s + w]
+        if m.mean() < 0.9:
+            return dict(t_ns=int(grid[s + w // 2]), z=None, rate_hz=0.0,
+                        live=True, coverage=float(m.mean()))
+        rate = float(w / ((grid[s + w - 1] - grid[s]) / 1e9)) if grid[s + w - 1] > grid[s] else 0.0
+        return dict(t_ns=int(grid[s + w // 2]), z=gz[s:s + w],
+                    rate_hz=round(rate, 1), live=True,
+                    coverage=float(m.mean()))
+
+
+class LiveDeviceEngine:
+    """Real device inventory from consenting, enrolled PHANTOM-LOCAL devices.
+
+    A device is counted only while it actively heartbeats to the studio
+    (explicit consent in action) from an address on the PHANTOM-LOCAL
+    subnet. Enrollment (type, pseudonymous id) is owner-controlled via the
+    device_registry flow. Localization is UNAVAILABLE: no real
+    multi-receiver RSSI exists yet, so no positions are reported.
+    """
+
+    PRESENT_AFTER_S = 45.0
+    STALE_AFTER_S = 180.0
+
+    def __init__(self):
+        self._beats = {}   # device_id -> dict(type, ip, first, last, count)
+
+    def heartbeat(self, device_id, dtype=None, ip=None, now=None):
+        now = now if now is not None else time.time()
+        d = self._beats.setdefault(device_id, dict(
+            id=device_id, type=dtype or "unknown", first=now, count=0))
+        if dtype and d["type"] == "unknown":
+            d["type"] = dtype
+        d.update(ip=ip, last=now)
+        d["count"] += 1
+        return dict(recorded=True, id=device_id, at=now)
+
+    def inventory(self, now=None):
+        now = now if now is not None else time.time()
+        out = []
+        for d in self._beats.values():
+            age = now - d["last"]
+            status = ("PRESENT" if age <= self.PRESENT_AFTER_S
+                      else "STALE" if age <= self.STALE_AFTER_S else "UNOBSERVED")
+            out.append(dict(id=d["id"], type=d["type"], status=status,
+                            last_heartbeat=d["last"], heartbeats=d["count"],
+                            ip=d.get("ip"),
+                            location=None,
+                            localization="UNAVAILABLE (no real multi-receiver RSSI)",
+                            simulated=False))
+        return out
+
+    def counts(self, now=None):
+        inv = self.inventory(now)
+        present = [d for d in inv if d["status"] == "PRESENT"]
+        return dict(phones=sum(1 for d in present if d["type"] == "phone"),
+                    laptops=sum(1 for d in present if d["type"] == "laptop"),
+                    total=len(present), simulated=False)
+
+
 # ---------------------------------------------------------------- scenarios
 
 
@@ -373,7 +505,13 @@ SCENARIOS = {
 
 
 class ClassroomService:
-    """Scenario playback: real CSI through the real model + simulated devices."""
+    """Scenario playback (replay) + physical live mode.
+
+    replay: recorded CSI through the real model + SIMULATED device layer.
+    live:   HMAC-verified collector journal through the same model + REAL
+            heartbeat-counted devices. Replay and simulated inputs are fully
+            disabled in live mode.
+    """
 
     def __init__(self, dataset=DATASET, meta_path=META, model_dir=MODEL_DIR):
         self._dataset_path, self._meta_path, self._model_dir = dataset, meta_path, model_dir
@@ -389,6 +527,13 @@ class ClassroomService:
         self.last_est = None
         self.playing = True
         self._by_label = None
+        # live mode
+        self.mode = "replay"
+        self.live = None                 # LiveCsiSource
+        self.live_devices = LiveDeviceEngine()
+        self.live_quality = None
+        self._pred_fh = None
+        self.pred_log_path = None
 
     # -- lazy loads (keeps studio boot fast) --
     def _ensure(self):
@@ -402,8 +547,54 @@ class ClassroomService:
         ids = [t for t in (self._by_label.get(label) or []) if t not in exclude]
         return ids[0] if ids else None
 
+    # -- mode --
+    def set_mode(self, mode, journal_path=None):
+        """Switch replay <-> live. Live requires the collector journal path
+        (radar2/events.jsonl of the ACTIVE acquisition); every prediction is
+        journaled with timestamps for later physical evaluation."""
+        self._ensure()
+        if mode == self.mode:
+            return self.state()
+        if mode == "live":
+            if not journal_path or not Path(journal_path).is_file():
+                raise FileNotFoundError(
+                    f"live mode needs the active collector journal, got {journal_path!r}")
+            self.mode = "live"
+            self.live = LiveCsiSource(journal_path)
+            self.tracker = ClassroomTracker()
+            self.last_est = None
+            self.playing = True
+            out = HERE / "experiments" / "classroom-proto-20261201"
+            out.mkdir(parents=True, exist_ok=True)
+            self.pred_log_path = out / f"live-predictions-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.jsonl"
+            self._pred_fh = open(self.pred_log_path, "a")
+            self._log_prediction(dict(event="live_start", journal=str(journal_path)))
+        else:
+            self.mode = "replay"
+            self.live = None
+            if self._pred_fh:
+                self._log_prediction(dict(event="live_stop"))
+                self._pred_fh.close()
+                self._pred_fh = None
+            self.set_scenario("empty")
+        return self.state()
+
+    def _log_prediction(self, rec):
+        if self._pred_fh:
+            rec = dict(rec)
+            rec["wall_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            rec["epoch_s"] = round(time.time(), 3)
+            self._pred_fh.write(json.dumps(rec) + "\n")
+            self._pred_fh.flush()
+
+    def heartbeat(self, device_id, dtype=None, ip=None):
+        """Real enrolled-device heartbeat (PHANTOM-LOCAL)."""
+        return self.live_devices.heartbeat(device_id, dtype=dtype, ip=ip)
+
     def set_scenario(self, name):
         self._ensure()
+        if self.mode == "live":
+            raise RuntimeError("scenarios are disabled in physical LIVE mode")
         if name not in SCENARIOS:
             raise KeyError(f"unknown scenario {name!r}; choices: {sorted(SCENARIOS)}")
         self.scenario = name
@@ -447,6 +638,8 @@ class ClassroomService:
     def step(self):
         """Advance one 4 s window (2 s hop). Idempotent when paused/finished."""
         self._ensure()
+        if self.mode == "live":
+            return self._step_live()
         if not self.playing:
             return self.state()
         w = self._next_window()
@@ -458,9 +651,31 @@ class ClassroomService:
         self.devsim.tick()
         return self.state()
 
+    def _step_live(self):
+        """Consume the next available live window; no-op when none arrived."""
+        w = self.live.poll_window() if self.live else None
+        if w is None:
+            return self.state()
+        self.live_quality = dict(rate_hz=w.get("rate_hz"), coverage=w.get("coverage"),
+                                 skipped_bad=self.live.skipped_bad)
+        if w.get("z") is None:                # low-coverage window: not vacancy evidence
+            self._log_prediction(dict(kind="window_skipped", quality=self.live_quality,
+                                      t_ns=w.get("t_ns")))
+            return self.state()
+        self.last_est = self._model.infer(w["z"])
+        snap = self.tracker.update(self.last_est)
+        self._log_prediction(dict(
+            kind="prediction", t_ns=w["t_ns"], quality=self.live_quality,
+            count=self.last_est.get("count"), count_probs=self.last_est.get("count_probs"),
+            count_conf=self.last_est.get("count_conf"), cls3=self.last_est.get("cls3"),
+            tracker_state=(snap or self.tracker.snapshot())["state"]))
+        return self.state()
+
     def device_control(self, did, action, **kw):
-        """UI control: changes simulator ground truth, never predictions."""
+        """UI control: changes simulator truth, never predictions. REPLAY only."""
         self._ensure()
+        if self.mode == "live":
+            raise RuntimeError("simulated device controls are disabled in physical LIVE mode")
         if action == "present":
             self.devsim.set_present(did, bool(kw.get("value")))
         elif action == "transmitting":
@@ -473,27 +688,42 @@ class ClassroomService:
 
     def state(self):
         snap = self.tracker.snapshot()
-        # devices are wall-clock driven, independent of CSI window stepping:
-        # a phone left in the room keeps beaconing even when playback pauses.
-        self.devsim.tick()
-        dev_counts = self.devsim.counts()
+        live = self.mode == "live"
+        if live:
+            dev_counts = self.live_devices.counts()
+            inventory = self.live_devices.inventory()
+        else:
+            # devices are wall-clock driven, independent of CSI window stepping:
+            # a phone left in the room keeps beaconing even when playback pauses.
+            self.devsim.tick()
+            dev_counts = self.devsim.counts()
+            inventory = self.devsim.inventory()
         spec = SCENARIOS.get(self.scenario, {})
         cur = self.segments[self.seg_idx] if self.seg_idx < len(self.segments) else None
         return dict(
             schema="phantom-classroom-proto-v1",
-            scenario=dict(name=self.scenario, title=spec.get("title"),
-                          stitched=bool(spec.get("stitched")),
+            mode=self.mode,
+            scenario=dict(name=("PHYSICAL LIVE" if live else self.scenario),
+                          title=("live collector telemetry" if live else spec.get("title")),
+                          stitched=False if live else bool(spec.get("stitched")),
                           segment=cur, n_segments=len(self.segments),
                           playing=self.playing),
+            live=(dict(quality=self.live_quality,
+                       predictions_log=str(self.pred_log_path) if self.pred_log_path else None,
+                       journal=str(self.live.journal) if self.live else None) if live else None),
             human=dict(
                 count=snap["count"],
                 count_probs=(self.last_est or {}).get("count_probs"),
                 confidence=(self.last_est or {}).get("count_conf"),
                 cls3=(self.last_est or {}).get("cls3"),
                 state=snap["state"],
-                source="real recorded CSI (train partition) via activity-v1 csi:count",
+                source=("LIVE HMAC-verified CSI via activity-v1 csi:count (no replay, no simulation)"
+                        if live else
+                        "real recorded CSI (train partition) via activity-v1 csi:count"),
                 simulated=False),
-            devices=dict(counts=dev_counts, inventory=self.devsim.inventory()),
+            devices=dict(counts=dev_counts, inventory=inventory,
+                         note=("real heartbeat-counted enrolled devices; localization UNAVAILABLE"
+                               if live else "SIMULATED device layer")),
             room=dict(status=("OCCUPIED" if snap["state"] == "OCCUPIED"
                               else "VACANT" if snap["state"] in ("VACANT", "CONFIRMED_VACANT")
                               else "UNCERTAIN"),

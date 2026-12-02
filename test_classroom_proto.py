@@ -135,3 +135,100 @@ def test_unknown_scenario_rejected():
     svc = CP.ClassroomService()
     with pytest.raises(KeyError):
         svc.set_scenario("nope")
+
+
+# ------------------------------------------------------------- live mode
+
+
+def _write_journal(path, packets):
+    """Synthetic collector journal: csi_packet lines from a recorded trial,
+    using the exact 256-byte payload layout + carrier offsets the decoder expects."""
+    import base64
+    import zlib
+
+    import numpy as np
+    from csi_metrics import CARRIERS
+    ds = CP.load_dataset()
+    t = ds["T004__csi_t"].astype("float64")[:packets]
+    z = ds["T004__csi_z"][:packets]
+    lines = []
+    for i in range(len(t)):
+        buf = bytearray(256)
+        for ci, k in enumerate(CARRIERS):
+            off = 2 * (64 + k % 64)
+            buf[off] = int(np.real(z[i, ci])) & 0xFF
+            buf[off + 1] = int(np.imag(z[i, ci])) & 0xFF
+        payload = bytes(buf)
+        head = f"CSI_B64,1,-50,0,0,0,0,0,0,0,0,0,{len(payload)},0,"
+        crc = zlib.crc32(payload, zlib.crc32(head.encode()))
+        raw = (head + f"{crc:08x}," + base64.b64encode(payload).decode()).encode().hex()
+        lines.append(json.dumps({"kind": "csi_packet",
+                                 "payload": {"host_ns": int(t[i]), "raw_hex": raw}}))
+    path.write_text("\n".join(lines) + "\n")
+
+
+def test_live_source_windows_and_crc_gate(tmp_path):
+    j = tmp_path / "events.jsonl"
+    _write_journal(j, 120)                      # ~6 s of 20 Hz CSI
+    src = CP.LiveCsiSource(j)
+    w = src.poll_window()
+    assert w is not None and w["z"] is not None
+    assert w["z"].shape == (80, 56) and w["coverage"] >= 0.9
+    # corrupt every line's payload -> CRC fails -> skipped, never inferred
+    bad = tmp_path / "bad.jsonl"
+    corrupted = []
+    for line in j.read_text().splitlines():
+        e = json.loads(line)
+        raw = e["payload"]["raw_hex"]
+        e["payload"]["raw_hex"] = ("00" if raw[:2] != "00" else "ff") + raw[2:]
+        corrupted.append(json.dumps(e))
+    bad.write_text("\n".join(corrupted) + "\n")
+    src2 = CP.LiveCsiSource(bad)
+    assert src2.poll_window() is None and src2.skipped_bad > 0
+
+
+def test_live_mode_disables_replay_and_sim(tmp_path):
+    j = tmp_path / "events.jsonl"
+    _write_journal(j, 120)
+    svc = CP.ClassroomService()
+    svc.set_mode("live", journal_path=str(j))
+    st = svc.state()
+    assert st["mode"] == "live" and st["devices"]["counts"]["simulated"] is False
+    assert "LIVE" in st["human"]["source"]
+    with pytest.raises(RuntimeError):
+        svc.set_scenario("two-enter")
+    with pytest.raises(RuntimeError):
+        svc.device_control("phone_1", "present", value=True)
+    svc.set_mode("replay")
+    assert svc.state()["mode"] == "replay"
+    svc.set_scenario("two-enter")             # works again in replay
+
+
+def test_live_predictions_are_journaled(tmp_path):
+    j = tmp_path / "events.jsonl"
+    _write_journal(j, 200)
+    svc = CP.ClassroomService()
+    svc.set_mode("live", journal_path=str(j))
+    svc._pred_fh.close()
+    svc._pred_fh = open(svc.pred_log_path, "a")   # keep same path after test close
+    try:
+        for _ in range(3):
+            svc.step()
+    finally:
+        svc.set_mode("replay")
+    recs = [json.loads(l) for l in open(svc.pred_log_path)]
+    preds = [r for r in recs if r.get("kind") == "prediction"]
+    assert preds and all("wall_utc" in r and "t_ns" in r for r in preds)
+    assert all("count" in r and "count_conf" in r for r in preds)
+
+
+def test_live_devices_heartbeat_lifecycle():
+    eng = CP.LiveDeviceEngine()
+    eng.heartbeat("shivam_iphone", dtype="phone", ip="192.168.4.20", now=1000.0)
+    inv = eng.inventory(now=1010.0)
+    assert inv[0]["status"] == "PRESENT" and inv[0]["simulated"] is False
+    assert inv[0]["location"] is None and "UNAVAILABLE" in inv[0]["localization"]
+    assert eng.counts(now=1010.0)["phones"] == 1
+    assert eng.inventory(now=1000.0 + 100)[0]["status"] == "STALE"
+    assert eng.counts(now=1000.0 + 100)["phones"] == 0   # stale != present
+    assert eng.inventory(now=1000.0 + 400)[0]["status"] == "UNOBSERVED"

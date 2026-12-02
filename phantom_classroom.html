@@ -48,7 +48,12 @@
 <body>
 <header>
   <h1>Classroom Intelligence</h1>
-  <span class="tag">Wi-Fi CSI prototype — real recorded CSI for humans; simulated device telemetry</span>
+  <span class="tag">Wi-Fi CSI prototype</span>
+  <span class="tag">
+    <button id="modeReplay" class="active">REPLAY DEMO</button>
+    <button id="modeLive">PHYSICAL LIVE</button>
+    <span id="liveBadge" class="pill" style="display:none;background:#123d22;color:var(--ok)">● LIVE CSI</span>
+  </span>
   <span class="tag"><a href="/" style="color:var(--acc)">← Studio</a></span>
 </header>
 <div class="wrap">
@@ -71,11 +76,12 @@
       <div class="src" id="hSrc"></div>
     </div>
     <div class="card">
-      <h2>Devices <span class="pill sim">SIMULATED</span></h2>
+      <h2>Devices <span id="devBadge" class="pill sim">SIMULATED</span></h2>
       <div class="row"><span>Phones</span><span class="big" id="dPhones">0</span></div>
       <div class="row"><span>Laptops</span><span class="big" id="dLaptops">0</span></div>
-      <div class="src">Simulated heartbeats + RSSI localization. The dataset has no
+      <div class="src" id="devNote">Simulated heartbeats + RSSI localization. The dataset has no
         device-specific observations; device counts never affect vacancy.</div>
+      <div class="src" id="liveQuality"></div>
     </div>
   </div>
   <div>
@@ -85,7 +91,7 @@
       <div class="src">Squares: ESP32 N1–N4. Door: left edge. Circles: estimated device
         positions (blue phone, purple laptop, ring = uncertainty). SIMULATED device layer.</div>
     </div>
-    <div class="card">
+    <div class="card" id="scenCard">
       <h2>Scenario (real recorded CSI, train partition)</h2>
       <div id="scenBtns"></div>
       <div class="src" id="scenInfo"></div>
@@ -95,17 +101,33 @@
         <button id="btnReset">↺ Restart scenario</button>
       </div>
     </div>
+    <div class="card" id="liveCard" style="display:none;">
+      <h2>Physical live</h2>
+      <div class="src" style="font-size:12px;color:var(--txt)">
+        Humans: HMAC-verified CSI from the wireless collector, decoded with the
+        CRC-verified decoder, inferred by the unchanged activity-v1 csi:count
+        model. Replay and simulation are fully disabled.</div>
+      <div class="src" id="predLog"></div>
+    </div>
   </div>
   <div>
     <div class="card">
       <h2>Entry / exit events</h2>
       <div class="events" id="events"><div style="color:var(--dim)">none yet</div></div>
     </div>
-    <div class="card">
+    <div class="card" id="devCtrlCard">
       <h2>Device controls <span class="pill sim">truth</span></h2>
       <div class="src" style="margin-bottom:6px;">These change the simulator's ground truth,
         never the model's predictions.</div>
       <div id="devList"></div>
+    </div>
+    <div class="card" id="devLiveCard" style="display:none;">
+      <h2>Enrolled devices <span class="pill sim" style="background:#123d22;color:var(--ok)">REAL</span></h2>
+      <div class="src" style="margin-bottom:6px;">A consenting device joins the count by opening
+        <b>http://192.168.4.10:8777/classroom-device</b> on PHANTOM-LOCAL and pressing
+        Start. Localization: <b>UNAVAILABLE</b> (no real multi-receiver RSSI yet).
+        Device counts never affect human vacancy.</div>
+      <div id="devLiveList"></div>
     </div>
   </div>
 </div>
@@ -140,7 +162,12 @@ document.getElementById("btnPlay").onclick = () => {
   playing = !playing;
   document.getElementById("btnPlay").textContent = playing ? "⏸ Pause" : "▶ Play";
 };
+document.getElementById("modeReplay").onclick = () =>
+  api("/api/classroom_mode",{mode:"replay"}).then(render);
+document.getElementById("modeLive").onclick = () =>
+  api("/api/classroom_mode",{mode:"live"}).then(render).catch(e => alert("live mode failed: "+e));
 let current = "empty";
+let mode = "replay";
 
 function drawMap(st) {
   const cv = document.getElementById("map"), ctx = cv.getContext("2d");
@@ -179,6 +206,25 @@ function drawMap(st) {
 
 function render(st) {
   if (!st || st.error) return;
+  mode = st.mode || "replay";
+  const live = mode === "live";
+  document.getElementById("modeReplay").classList.toggle("active", !live);
+  document.getElementById("modeLive").classList.toggle("active", live);
+  document.getElementById("liveBadge").style.display = live ? "inline-block" : "none";
+  document.getElementById("scenCard").style.display = live ? "none" : "block";
+  document.getElementById("liveCard").style.display = live ? "block" : "none";
+  document.getElementById("devCtrlCard").style.display = live ? "none" : "block";
+  document.getElementById("devLiveCard").style.display = live ? "block" : "none";
+  const devBadge = document.getElementById("devBadge");
+  devBadge.textContent = live ? "REAL" : "SIMULATED";
+  document.getElementById("devNote").textContent = live
+    ? "Real heartbeat-counted enrolled devices on PHANTOM-LOCAL. Counting is independent of humans; localization UNAVAILABLE."
+    : "Simulated heartbeats + RSSI localization. The dataset has no device-specific observations; device counts never affect vacancy.";
+  document.getElementById("liveQuality").textContent = (live && st.live && st.live.quality)
+    ? `CSI ${st.live.quality.rate_hz ?? "–"} Hz · coverage ${((st.live.quality.coverage??0)*100).toFixed(0)}% · bad lines skipped ${st.live.quality.skipped_bad}`
+    : "";
+  document.getElementById("predLog").textContent = (live && st.live && st.live.predictions_log)
+    ? "recording predictions → " + st.live.predictions_log : "";
   current = st.scenario.name;
   document.querySelectorAll("#scenBtns button").forEach(b =>
     b.classList.toggle("active", b.id === "scen-"+current));
@@ -214,7 +260,17 @@ function render(st) {
   }
   const dl = document.getElementById("devList");
   dl.innerHTML = "";
+  const lv = document.getElementById("devLiveList");
+  lv.innerHTML = "";
   for (const d of st.devices.inventory) {
+    if (live) {
+      const row = document.createElement("div");
+      row.className = "dev";
+      row.innerHTML = `${d.id} <span class="st ${d.status}">${d.status}</span><br>` +
+        `<span style="color:var(--dim)">${d.type} · ${d.ip||"?"} · ${d.heartbeats??0} beats · localization UNAVAILABLE</span>`;
+      lv.appendChild(row);
+      continue;
+    }
     const row = document.createElement("div");
     row.className = "dev";
     row.innerHTML = `${d.id} <span class="st ${d.status}">${d.status}</span><br>` +
