@@ -418,6 +418,23 @@ header::after {
 }
 #tourDots span.active { background: var(--primary); }
 #tourDots span.done { background: var(--good); }
+
+/* Caregiver privacy mode: resident-identifying detail is hidden while a visit is active */
+body.care-privacy .privacy-sensitive { display: none !important; }
+.privacy-placeholder {
+  display: none;
+  padding: 22px;
+  border: 1px dashed var(--primary);
+  border-radius: 8px;
+  color: var(--text-muted);
+  text-align: center;
+  font-size: 0.9rem;
+  margin-bottom: 16px;
+}
+body.care-privacy .privacy-placeholder { display: block; }
+#careCard .tag-care { background: var(--primary); color: #fff; }
+#careEventsTable td, #careTotalsTable td { padding: 3px 8px 3px 0; vertical-align: top; }
+#careControls button:disabled { opacity: 0.4; cursor: not-allowed; }
 </style>
 </head>
 <body>
@@ -528,7 +545,8 @@ header::after {
     </div>
     <div id="wifiSpatialNote" style="display:none;margin-top:8px;padding:8px 12px;border:1px solid var(--warn);border-radius:6px;color:var(--warn);font-size:.8rem;">Wi-Fi-only mode: spatial and zone estimates on the Spatial Intelligence page are radar-derived. They are NOT Wi-Fi localization and are de-emphasized while this mode is active.</div>
     <div id="modalityComparison" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin-top:12px;"></div>
-    <div style="margin-top:12px;">
+    <div class="privacy-placeholder">Activity detail hidden — caregiver privacy mode (occupancy sensing continues)</div>
+    <div style="margin-top:12px;" class="privacy-sensitive">
       <div class="text-muted" style="font-size:.75rem;margin-bottom:4px;">Decision history per pipeline (occupancy over time; marks = cross-modal disagreement)</div>
       <canvas id="modalityHistory" width="900" height="96" style="width:100%;border:1px solid var(--border);border-radius:6px;"></canvas>
       <div class="text-muted" style="font-size:.75rem;margin:6px 0 4px;">P(occupied) per pipeline over time</div>
@@ -569,7 +587,8 @@ header::after {
       <button id="actFreeMovementBtn">Enable Free Movement</button>
       <span id="actOpenEvent" class="text-muted" style="font-size:.8rem;"></span>
     </div>
-    <div class="grid">
+    <div class="privacy-placeholder">Detailed individual activity predictions hidden — caregiver privacy mode</div>
+    <div class="grid privacy-sensitive">
       <div class="card"><h3>Occupancy</h3><div id="actOcc" style="font-size:1.6rem;font-weight:700;">-</div><div id="actOccConf" class="text-muted"></div></div>
       <div class="card"><h3>Occupant count</h3><div id="actCount" style="font-size:1.6rem;font-weight:700;">-</div><div class="text-muted">0 / 1 / 2 (training support)</div></div>
       <div class="card"><h3>Activity class (3-way)</h3><div id="actCls3" style="font-size:1.6rem;font-weight:700;">-</div><div id="actCls3Conf" class="text-muted"></div></div>
@@ -587,6 +606,82 @@ header::after {
   </div>
   <!-- 1. COMMAND CENTER -->
   <div id="page-command" class="page-view active">
+    <!-- Single-resident care layer: additive protocol/timeline UI over the existing engines.
+         Single occupancy is an operating assumption, never a sensor measurement. -->
+    <section class="card" id="careCard" style="margin-bottom:16px; border-left:4px solid var(--primary);">
+      <div class="card-header">
+        <h2 class="card-title">Care Monitor · Single Resident</h2>
+        <span class="tag tag-care">RESEARCH PROTOTYPE</span>
+      </div>
+      <div style="display:flex; gap:20px; flex-wrap:wrap; align-items:flex-start;">
+        <div style="min-width:230px;">
+          <div id="careState" class="metric-big" style="font-size:1.4rem; margin:4px 0;">–</div>
+          <div id="careSince" class="metric-sub">–</div>
+          <div id="careReason" style="font-size:0.8rem; color:var(--text-muted); margin-top:4px;">–</div>
+        </div>
+        <div style="flex:1; min-width:280px;">
+          <div id="careControls" style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button id="btnCareCheckin" title="Manual caregiver check-in request (same role as a future physical button)">Caregiver check-in</button>
+            <button id="btnCareConfirm" style="background:var(--good); color:#04160b;" title="Caregiver explicitly confirms arrival: the only way into privacy mode">Confirm arrival · start privacy</button>
+            <button id="btnCareCancel" title="Cancel the pending check-in request">Cancel request</button>
+            <button id="btnCareCheckout" style="background:var(--warn); color:#1d1502;" title="Caregiver explicitly checks out: the only way out of privacy mode">Caregiver check-out</button>
+            <button id="btnCareResident" title="Operator/resident confirms the resident after checkout">Resident confirmed</button>
+          </div>
+          <div id="careAssumption" style="font-size:0.74rem; color:var(--text-muted); margin-top:8px;"></div>
+          <div id="careSuppressed" style="display:none; font-size:0.8rem; color:var(--warn); margin-top:6px;"></div>
+        </div>
+      </div>
+      <div id="carePrivacyBanner" style="display:none; margin-top:10px; padding:10px 14px; border:1px solid var(--primary); border-radius:6px; background:rgba(76,142,240,.12); font-size:0.85rem;">
+        <strong>Caregiver privacy mode active.</strong> Detailed activity predictions and resident maps are hidden, the resident activity timeline is paused, and only basic occupancy and sensor-health monitoring continue. Privacy mode ends only when the caregiver checks out, never on a timeout or a signal disturbance.
+      </div>
+      <div style="margin-top:12px; border-top:1px solid var(--border); padding-top:10px;">
+        <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+          <strong style="font-size:0.85rem;">Doorway check-in detector</strong>
+          <span class="tag tag-sim">EXPERIMENTAL</span>
+          <span id="careDoorwayStatus" style="font-size:0.8rem; color:var(--text-muted);">–</span>
+          <label style="font-size:0.8rem;"><input type="checkbox" id="careDoorwayEnabled"> enabled</label>
+          <button id="btnCareBaseline" style="font-size:0.75rem;" title="Capture the CSI doorway reference with the doorway area empty (after any hardware move)">Recapture doorway baseline</button>
+          <span style="font-size:0.75rem; color:var(--text-muted);">Door (operator-marked):</span>
+          <button id="btnDoorOpen" style="font-size:0.75rem;">open</button>
+          <button id="btnDoorClosed" style="font-size:0.75rem;">closed</button>
+          <span id="careDoorState" style="font-size:0.75rem; color:var(--text-muted);"></span>
+        </div>
+        <div id="careDoorwayNote" style="font-size:0.72rem; color:var(--text-muted); margin-top:4px;"></div>
+      </div>
+    </section>
+
+    <div class="grid-2" style="margin-bottom:16px;">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Recent Resident Activity</h2>
+          <span class="tag tag-neutral">CONFIRMED TRANSITIONS</span>
+        </div>
+        <div id="careActivityOpen" style="font-size:0.8rem; color:var(--text-muted); margin-bottom:6px;">–</div>
+        <div class="scroll-panel" style="max-height:280px;">
+          <table style="font-size:0.78rem;">
+            <thead><tr><th>Time (UTC)</th><th>Event</th><th>Detail</th></tr></thead>
+            <tbody id="careEventsTable"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Today</h2>
+          <span class="tag tag-neutral">DAILY TOTALS</span>
+        </div>
+        <table style="font-size:0.85rem;"><tbody id="careTotalsTable"></tbody></table>
+        <div id="careTotalsNote" style="font-size:0.72rem; color:var(--text-muted); margin-top:6px;"></div>
+        <div style="margin-top:10px; border-top:1px solid var(--border); padding-top:8px;">
+          <strong style="font-size:0.78rem;">Experiment ground truth (consenting research sessions)</strong>
+          <div style="display:flex; gap:6px; margin-top:6px;">
+            <input id="careMarkLabel" placeholder="e.g. step 6: stand near exterior ESP32 for 4 s" style="flex:1; font-size:0.78rem;">
+            <button id="btnCareMark" style="font-size:0.78rem;">Mark</button>
+          </div>
+          <div id="careMarkStatus" style="font-size:0.72rem; color:var(--text-muted); margin-top:4px;"></div>
+        </div>
+      </div>
+    </div>
+
     <div class="grid">
       <div class="card">
         <div class="card-header">
@@ -713,7 +808,8 @@ header::after {
       <span class="tag tag-replay">Phase 10 Core</span>
     </div>
 
-    <div class="grid-2">
+    <div class="privacy-placeholder">Resident spatial maps hidden — caregiver privacy mode</div>
+    <div class="grid-2 privacy-sensitive">
       <div class="card">
         <div class="card-header">
           <h3 class="card-title">Phase 9 Raw Estimate (0.4 s Instant)</h3>
@@ -742,7 +838,7 @@ header::after {
       </div>
     </div>
 
-    <div class="card" style="margin-bottom:16px;">
+    <div class="card privacy-sensitive" style="margin-bottom:16px;">
       <div class="card-header">
         <h3 class="card-title">Radar Ranges: Raw Detection vs Filtered Component Track (Last 30 s)</h3>
         <span class="tag tag-neutral">Dual-Track Kalman Filtering</span>
@@ -1524,6 +1620,158 @@ $("btnLiveHw").onclick = async () => {
   fetchState();
 };
 
+// ---- Care Monitor (single-resident research prototype) ----
+const escHtml = v => String(v == null ? "" : v).replace(/[&<>"']/g,
+  c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function fmtDur(sec) {
+  sec = Math.max(0, Math.round(sec || 0));
+  if (sec < 60) return sec + "s";
+  const m = Math.floor(sec / 60), s = sec % 60;
+  if (m < 60) return m + "m " + (s ? s + "s" : "");
+  return Math.floor(m / 60) + "h " + (m % 60) + "m";
+}
+
+const CARE_EVENT_NAMES = {
+  resident_entered: "Resident entered room",
+  resident_left: "Resident left room",
+  activity_started: e => e.activity === "WALKING" ? "Resident walking" : "Resident stationary (standing/resting)",
+  activity_stopped: e => e.activity === "WALKING" ? "Walking ended" : "Stationary period ended",
+  extended_inactivity: "Extended inactivity",
+  caregiver_checkin_requested: "Caregiver check-in requested",
+  caregiver_confirmed: "Privacy mode activated (caregiver confirmed)",
+  caregiver_checkout: "Caregiver check-out",
+  resident_confirmed: "Resident confirmed · monitoring resumed",
+  checkin_request_expired: "Check-in request expired",
+  checkin_cancelled: "Check-in request cancelled",
+  individual_tracking_suppressed: "Individual tracking suppressed",
+  individual_tracking_resumed: "Individual tracking resumed",
+  sensor_lost: e => "Sensor disconnected: " + e.sensor,
+  sensor_recovered: e => "Sensor recovered: " + e.sensor,
+  monitoring_recovered: "Monitoring recovered",
+  room_vacant_after_checkout: "Room vacant after checkout",
+  doorway_classification: e => "Doorway CSI: " + String(e.classification || "").replace(/_/g, " ").toLowerCase(),
+  doorway_baseline_captured: "Doorway baseline captured",
+  door_state: e => "Door marked " + (e.open ? "open" : "closed"),
+  experiment_truth: e => "Ground truth: " + (e.label || ""),
+};
+
+function careEventName(e) {
+  if (e.kind === "state") {
+    // Only the UNCERTAIN transition adds information beyond the dedicated events.
+    return e.to === "UNCERTAIN" ? "Monitoring uncertain / degraded" : null;
+  }
+  const n = CARE_EVENT_NAMES[e.kind];
+  if (!n) return null;
+  return typeof n === "function" ? n(e) : n;
+}
+
+function careEventDetail(e) {
+  const parts = [];
+  if (e.duration_s != null) parts.push("duration " + fmtDur(e.duration_s));
+  if (e.visit_duration_s != null) parts.push("visit " + fmtDur(e.visit_duration_s));
+  if (e.location) parts.push("location " + e.location);
+  if (e.confidence != null) parts.push("confidence " + Number(e.confidence).toFixed(2));
+  if (e.basis && e.kind !== "doorway_classification") parts.push("via " + e.basis);
+  if (e.kind === "individual_tracking_suppressed" && e.reason) parts.push(e.reason);
+  if (e.dev != null) parts.push("deviation " + e.dev + "σ");
+  if (e.stationary_for_s != null) parts.push("stationary " + fmtDur(e.stationary_for_s));
+  if (e.note && e.kind === "experiment_truth" && e.note !== e.label) parts.push(e.note);
+  if (e.experimental) parts.push("EXPERIMENTAL");
+  return escHtml(parts.join(" · "));
+}
+
+function renderCare(s) {
+  const care = s.care;
+  const priv = !!(care && care.privacy);
+  document.body.classList.toggle("care-privacy", priv);
+  if (!care) return;
+  const stateColors = { EMPTY: "var(--text-muted)", MONITORING: "var(--good)",
+    CHECKIN_REQUESTED: "var(--warn)", PRIVACY: "var(--primary)",
+    CHECKOUT_PENDING: "var(--warn)", UNCERTAIN: "var(--bad)" };
+  $("careState").textContent = care.state_label || care.state || "–";
+  $("careState").style.color = stateColors[care.state] || "var(--text)";
+  $("careSince").textContent = care.state_since_s != null ? "for " + fmtDur(care.state_since_s) : "";
+  $("careReason").textContent = care.reason || "";
+  $("careAssumption").textContent = care.disclaimer || care.assumption || "";
+  $("carePrivacyBanner").style.display = priv ? "block" : "none";
+  const sup = $("careSuppressed");
+  if (care.suppressed && !priv) {
+    sup.style.display = "block";
+    sup.textContent = "Individual tracking suppressed: " + (care.suppress_reason || "uncertain conditions");
+  } else {
+    sup.style.display = "none";
+  }
+  const en = (id, on) => { const b = $(id); if (b) b.disabled = !on; };
+  en("btnCareCheckin", care.state === "EMPTY" || care.state === "MONITORING");
+  en("btnCareConfirm", care.state === "CHECKIN_REQUESTED");
+  en("btnCareCancel", care.state === "CHECKIN_REQUESTED");
+  en("btnCareCheckout", care.state === "PRIVACY");
+  en("btnCareResident", care.state === "CHECKOUT_PENDING");
+  const dw = care.doorway || {};
+  $("careDoorwayEnabled").checked = !!dw.enabled;
+  $("careDoorwayStatus").textContent = dw.baseline === "MISSING"
+    ? "baseline missing — capture it with the doorway area empty"
+    : ("phase " + (dw.phase || "–") + " · deviation " + (dw.dev != null ? dw.dev + "σ" : "–") +
+       " · motion " + (dw.motion != null ? dw.motion : "–") +
+       (dw.episode_s != null ? " · episode " + dw.episode_s + " s" : "") +
+       " · baseline age " + fmtDur(dw.baseline_age_s || 0));
+  $("careDoorwayNote").textContent = dw.note || "";
+  $("careDoorState").textContent = care.door_open == null ? "unmarked" : (care.door_open ? "open" : "closed");
+  const open = care.activity_open;
+  $("careActivityOpen").textContent = priv
+    ? "Timeline paused during caregiver privacy mode; occupancy sensing continues."
+    : open ? ("Now: " + (open.kind === "WALKING" ? "walking" : "stationary") +
+              " for " + fmtDur(open.since_s) + (open.location ? " · " + open.location : ""))
+           : (care.state === "MONITORING" ? "Resident present; opening activity segment…" : "–");
+  const rows = [];
+  (care.events || []).slice().reverse().forEach(e => {
+    const name = careEventName(e);
+    if (!name) return;
+    rows.push("<tr><td class='text-mono'>" + escHtml((e.utc || "").slice(11, 19)) +
+              "</td><td>" + escHtml(name) + "</td><td>" + careEventDetail(e) + "</td></tr>");
+  });
+  $("careEventsTable").innerHTML = rows.join("") ||
+    "<tr><td colspan='3' class='text-muted'>No events yet</td></tr>";
+  const t = care.totals || {};
+  const dash = "<span class='text-muted' title='Not supported by this configuration'>—</span>";
+  $("careTotalsTable").innerHTML = [
+    ["Time in bed", t.bed_s == null ? dash : fmtDur(t.bed_s)],
+    ["Time walking", fmtDur(t.walking_s || 0)],
+    ["Time standing", t.standing_s == null ? dash : fmtDur(t.standing_s)],
+    ["Time resting", t.resting_s == null ? dash : fmtDur(t.resting_s)],
+    ["Time stationary (standing/resting not separable)", fmtDur(t.stationary_s || 0)],
+    ["Caregiver visits", String(t.caregiver_visits || 0)],
+    ["Total caregiver visit time", fmtDur(t.caregiver_visit_s || 0)],
+    ["Unknown / unmonitored", fmtDur(t.unknown_unmonitored_s || 0)],
+    ["Room empty", fmtDur(t.empty_s || 0)],
+  ].map(r => "<tr><td>" + r[0] + "</td><td class='text-mono'>" + r[1] + "</td></tr>").join("");
+  $("careTotalsNote").textContent = (t.note || "") +
+    " Time in bed and the standing/resting split are shown as “—”: not supported by this configuration.";
+}
+
+$("btnCareCheckin").onclick = async () => { await request("care_checkin", { basis: "manual_ui" }); fetchState(); };
+$("btnCareConfirm").onclick = async () => { await request("care_confirm", {}); fetchState(); };
+$("btnCareCancel").onclick = async () => { await request("care_cancel", {}); fetchState(); };
+$("btnCareCheckout").onclick = async () => { await request("care_checkout", {}); fetchState(); };
+$("btnCareResident").onclick = async () => { await request("care_resident_confirm", {}); fetchState(); };
+$("careDoorwayEnabled").onchange = async ev => { await request("care_doorway", { enabled: ev.target.checked }); fetchState(); };
+$("btnCareBaseline").onclick = async () => {
+  if (!confirm("Capture a new doorway CSI baseline? Keep the doorway area empty (no one near the exterior ESP32) for the next ~10 seconds.")) return;
+  await request("care_doorway_baseline", {});
+  fetchState();
+};
+$("btnDoorOpen").onclick = async () => { await request("care_door", { open: true }); fetchState(); };
+$("btnDoorClosed").onclick = async () => { await request("care_door", { open: false }); fetchState(); };
+$("btnCareMark").onclick = async () => {
+  const label = $("careMarkLabel").value.trim();
+  if (!label) return;
+  await request("care_mark", { label });
+  $("careMarkStatus").textContent = "Marked: " + label;
+  $("careMarkLabel").value = "";
+  fetchState();
+};
+
 $("categoryPicker").onchange = () => {
   populateTrialsForCategory($("categoryPicker").value);
 };
@@ -1687,6 +1935,7 @@ document.addEventListener("keydown", (e) => {
 function render(s) {
   if (window.renderWifi) window.renderWifi(s);
   renderActivity(s);
+  renderCare(s);
   renderTruth(s.input_source === "LIVE_HARDWARE" && !s.is_simulated ? s.live_session : null, s.decision);
   $("connectionStatus").textContent = "Connected";
   $("connectionStatus").style.color = "var(--good)";

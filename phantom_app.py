@@ -33,6 +33,7 @@ import phantom_anomaly as N
 import phantom_automation as M
 import phantom_benchmarks as B
 import phantom_calibration as C
+import phantom_care as CARE
 import phantom_uncertainty as U
 import phantom_five_prelim as P7
 import phantom_fusionq as FQ
@@ -552,6 +553,13 @@ class UnifiedApp(L9.Live9):
                 if ref.get("environment") == self.environment["id"]:
                     self.wifi_reference = ref
 
+        # Single-resident care layer (controlled research prototype): care state machine,
+        # caregiver check-in protocol, confirmed-transition activity timeline and daily
+        # totals. Additive only: it consumes the combined engine's decisions and never
+        # re-routes, retrains or replaces any inference. Persists under <data>/care.
+        self.care = CARE.CareMachine(self.data/"care" if self.data else None)
+        self.care_error = None
+
         # Repeatable sensor-failure experiment results (computed on demand, cached, deterministic)
         self.failure_experiments = {}
 
@@ -638,6 +646,10 @@ class UnifiedApp(L9.Live9):
             wifi_reference=None if not self.wifi_reference else dict(kind=self.wifi_reference["kind"],
                                                                       start_ns=self.wifi_reference["start_ns"],
                                                                       stop_ns=self.wifi_reference["stop_ns"]))
+        # Caregiver privacy mode pauses detailed resident activity logging in the session
+        # journal too: occupancy and sensor health keep recording, activity detail does not.
+        if getattr(self, "care", None) is not None and self.care.state == "PRIVACY":
+            rec = CARE.redact_for_privacy(rec)
         self.session.log(rec, simulated)
 
     def start_sim_live(self, recording_id, speed=1.0, drop_windows=None):
@@ -693,6 +705,12 @@ class UnifiedApp(L9.Live9):
     def decide_once(self):
         super().decide_once()
         self._compare_modalities()
+        if getattr(self, "care", None) is not None:
+            try:
+                self._care_tick()
+                self.care_error = None
+            except Exception as exc:
+                self.care_error = f"{type(exc).__name__}: {exc}"
         if self.activity is not None and self.last_end is not None:
             try:
                 pts = self.window_points(self.last_end, L8.LOOKBACK_NS)
@@ -722,6 +740,80 @@ class UnifiedApp(L9.Live9):
                 self.session.error = None
             except Exception as exc:
                 self.session.error = f"{type(exc).__name__}: {exc}"
+
+    def _care_action(self, name, body):
+        """Manual caregiver protocol, care configuration and experiment ground-truth marks.
+        Every operation is an explicit operator/caregiver action recorded in the care
+        journal; none of them feed back into any inference or scoring path."""
+        if self.mode != "LIVE" or self.sim_live:
+            raise ValueError("Care actions need LIVE hardware mode")
+        care, t = self.care, self.clock()
+        if name == "care_checkin":
+            basis = body.get("basis", "manual_ui")
+            if basis not in ("manual_ui", "manual_button"):
+                raise ValueError("Check-in basis must be manual_ui or manual_button")
+            care.request_checkin(t, basis=basis)
+            if body.get("confirmed") is True:
+                care.confirm(t)  # direct manual check-in: request + explicit confirm
+        elif name == "care_confirm":
+            care.confirm(t)
+        elif name == "care_cancel":
+            care.cancel_request(t)
+        elif name == "care_checkout":
+            care.checkout(t)
+        elif name == "care_resident_confirm":
+            care.resident_confirm(t, basis="operator")
+        elif name == "care_door":
+            care.set_door(t, body.get("open") is True)
+        elif name == "care_mark":
+            out = care.mark_truth(t, body.get("label"), body.get("note", ""))
+            # Optional passthrough to the existing session truth-marking (occupancy/activity).
+            if self.session is not None and (body.get("occupancy") or body.get("activity")):
+                self.session.mark(body.get("occupancy"), body.get("note", ""), t,
+                                  activity=body.get("activity"))
+            return dict(care_mark=out, state=care.snapshot(t)["state"])
+        elif name == "care_doorway":
+            dw = {}
+            if "enabled" in body:
+                dw["enabled"] = bool(body["enabled"])
+            limits = dict(persist_s=(1, 15), dev_threshold=(0.5, 20), pass_max_s=(0.5, 10),
+                          motion_low=(0.005, 0.5), motion_high=(0.01, 1.0), cooldown_s=(5, 3600))
+            for k, (lo, hi) in limits.items():
+                if k in body:
+                    v = float(body[k])
+                    if not lo <= v <= hi:
+                        raise ValueError(f"doorway {k} must be within [{lo}, {hi}]")
+                    dw[k] = v
+            care.apply_config({"doorway": dw})
+        elif name == "care_doorway_baseline":
+            with self.lock:
+                pts = self.window_points(self.clock(), 10_000_000_000).get("csi1", [])
+            care.capture_doorway_baseline(t, pts, note=str(body.get("note") or "operator capture")[:200])
+        elif name == "care_config":
+            care.apply_config({k: body[k] for k in CARE.CONFIG_LIMITS if k in body})
+        else:
+            raise ValueError(f"Unknown care action {name!r}")
+        return self.state()
+
+    def _care_tick(self):
+        """Feeds the combined engine's untouched decision into the care layer once per
+        tick. The care layer is display/protocol-scoped: nothing it produces is fed back
+        into any inference, tracking or scoring path. Active only on real LIVE hardware;
+        in REPLAY or SIMULATED_LIVE it records INACTIVE time instead of resident events."""
+        with self.lock:
+            if self.result is None or self.last_end is None:
+                return
+            live = self.mode == "LIVE" and not self.sim_live and not self.simulated()
+            end = self.last_end
+            decision = copy.deepcopy(self.combined_decision or self.result["adaptive"])
+            streams = self.live_health(self.clock()) if live else None
+            est10 = (self.p9 or {}).get("estimate10") or {}
+            zone = est10.get("zone") if isinstance(est10, dict) else None
+            if isinstance(zone, dict):
+                zone = zone.get("label")
+            csi = self.window_points(end, 1_200_000_000).get("csi1") if live else None
+        self.care.update(end, decision, streams=streams, location=zone,
+                         doorway_packets=csi, live=live)
 
     def route_decision(self, out, pts, end, mask, engine):
         """Computes the independent Wi-Fi-only and radar-only predictions for this
@@ -1239,6 +1331,8 @@ class UnifiedApp(L9.Live9):
                 self.session.mark(body.get("occupancy"), body.get("note", ""), self.clock(),
                                   activity=body.get("activity"))
                 return self.state()
+            if name.startswith("care_"):
+                return self._care_action(name, body)
             if name == "seek":
                 pos = body.get("position_s", body.get("offset_s", 0.0))
                 self.seek_replay(pos)
@@ -1677,6 +1771,14 @@ class UnifiedApp(L9.Live9):
         base["trials_configured"] = bool(self.trials_dir)
         base["environment"] = self.environment if self.mode == "LIVE" and not self.sim_live else dict(id="original-room", name="Original-room replay")
         base["inference_mode"] = self.inference_mode
+        # Single-resident care layer (controlled research prototype): state machine,
+        # caregiver protocol, confirmed-transition timeline, daily totals and the
+        # EXPERIMENTAL doorway check-in request detector. Additive: all existing
+        # prediction, comparison and diagnostic fields above are unchanged. During
+        # caregiver privacy mode the UI suppresses activity detail and resident maps;
+        # this diagnostic API still carries full predictions.
+        base["care"] = self.care.snapshot(self.clock())
+        base["care"]["error"] = self.care_error
         base["comparison"] = self.comparison
         base["selected_decision"] = ((self.comparison or {}).get("predictions") or {}).get(self.inference_mode)
         # Decision routing: which pipeline actually drives tracker/automation/history.
@@ -1767,6 +1869,55 @@ class UnifiedApp(L9.Live9):
                 "note": ("Truth redacted until POST /api/blind_reveal; the "
                          "reveal is logged and returns aggregate agreement "
                          "only. Predictions are never ground truth.")}
+        # Caregiver privacy mode: suppress detailed individual activity inference and
+        # resident spatial estimates across every surface of this diagnostic payload.
+        # Basic occupancy, occupancy probabilities and sensor health stay visible.
+        if self.care.state == "PRIVACY":
+            base = self._privacy_redact_state(base)
+        return base
+
+    @staticmethod
+    def _privacy_redact_state(base):
+        def shrink(p):
+            if not p:
+                return p
+            p = dict(p)
+            p["label"] = None
+            p["probabilities"] = None
+            return p
+        base = dict(base, privacy_redacted=True)
+        if base.get("decision"):
+            d = dict(base["decision"], label=None, probabilities=None)
+            d["experts"] = {s: (dict(e, label=None, probabilities=None) if e else e)
+                            for s, e in (d.get("experts") or {}).items()}
+            d["explanation"] = ["Caregiver privacy mode: detailed activity inference is "
+                                "suppressed; basic occupancy and sensor health continue."]
+            base["decision"] = d
+        if base.get("comparison"):
+            base["comparison"] = dict(
+                base["comparison"],
+                predictions={k: shrink(v) for k, v in
+                             (base["comparison"].get("predictions") or {}).items()})
+        if base.get("selected_decision"):
+            base["selected_decision"] = shrink(base["selected_decision"])
+        if base.get("decision_history"):
+            rows = []
+            for row in base["decision_history"]:
+                rows.append({k: (dict(v, label=None) if isinstance(v, dict) and "label" in v else v)
+                             for k, v in row.items()})
+            base["decision_history"] = rows
+        if base.get("history"):
+            base["history"] = [dict(h, label=None) for h in base["history"]]
+        if base.get("track"):
+            base["track"] = dict(base["track"], activity=None)
+        if base.get("spatial"):
+            base["spatial"] = dict(base["spatial"], estimate=None, stabilized=None,
+                                   range_debug=None)
+        if base.get("activity"):
+            base["activity"] = dict(available=False,
+                                    privacy="Caregiver privacy mode: activity intelligence hidden")
+        if base.get("anomalies"):
+            base["anomalies"] = None
         return base
 
 
