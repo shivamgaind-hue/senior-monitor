@@ -339,8 +339,12 @@ class CareMachine:
     with the combined decision, stream health and (optional) radar zone. All times are
     host monotonic ns."""
 
-    def __init__(self, folder=None, config=None, now_ns=None):
+    def __init__(self, folder=None, config=None, now_ns=None, wall_offset_ns=None):
         self.store = _Store(folder)
+        # The app feeds host MONOTONIC ns (time.monotonic_ns); UTC and day fields need
+        # the wall-clock offset, same pattern as phantom_live9's analytics.
+        self.wall_offset_ns = (time.time_ns() - time.monotonic_ns()) \
+            if wall_offset_ns is None else int(wall_offset_ns)
         self.config = json.loads(json.dumps(DEFAULT_CONFIG))
         if config:
             self.apply_config(config)
@@ -416,8 +420,13 @@ class CareMachine:
             doorway_baseline=self.doorway.baseline_dict()))
 
     # ----------------------------------------------------------------- events
+    def wall_ns(self, t_ns):
+        """Host monotonic ns -> wall-clock ns (same offset the rest of the studio uses)."""
+        return t_ns + self.wall_offset_ns
+
     def _event(self, t_ns, kind, **detail):
-        e = dict(t_ns=t_ns, utc=_utc(t_ns), day=_day(t_ns), kind=kind, state=self.state, **detail)
+        wall = self.wall_ns(t_ns)
+        e = dict(t_ns=t_ns, utc=_utc(wall), day=_day(wall), kind=kind, state=self.state, **detail)
         self.events.append(e)
         self.store.event(e)
         return e
@@ -434,7 +443,7 @@ class CareMachine:
         if self._segment and self._segment["kind"] == kind:
             return
         self._close_segment(t_ns)
-        self._segment = dict(kind=kind, start_ns=t_ns, day=_day(t_ns))
+        self._segment = dict(kind=kind, start_ns=t_ns, day=_day(self.wall_ns(t_ns)))
 
     def _close_segment(self, t_ns):
         seg = self._segment
@@ -627,7 +636,7 @@ class CareMachine:
             # Experimental doorway detector: requests only, never confirms.
             door = None
             if doorway_packets is not None:
-                door = self.doorway.update(doorway_packets, t_ns)
+                door = self.doorway.update(doorway_packets, self.wall_ns(t_ns))
                 self.store.doorway(door)
                 if door.get("classification"):
                     self._event(t_ns, "doorway_classification",
@@ -742,7 +751,7 @@ class CareMachine:
 
     def capture_doorway_baseline(self, t_ns, packets, note="operator capture"):
         with self.lock:
-            out = self.doorway.capture_baseline(packets, t_ns, note=note)
+            out = self.doorway.capture_baseline(packets, self.wall_ns(t_ns), note=note)
             self._event(t_ns, "doorway_baseline_captured", packets=out["packets"],
                         subcarriers=out["subcarriers"], note=note)
             self._snapshot()
@@ -789,7 +798,7 @@ class CareMachine:
     # ---------------------------------------------------------------- snapshot
     def snapshot(self, now_ns, events_limit=60):
         with self.lock:
-            day = _day(now_ns)
+            day = _day(self.wall_ns(now_ns))
             dw = dict(self.doorway.last)
             dw["enabled"] = bool(self.config["doorway"].get("enabled"))
             dw["experimental"] = True
@@ -798,13 +807,14 @@ class CareMachine:
                           "never identifies the person.")
             return dict(
                 active=True, state=self.state, state_label=STATE_LABELS[self.state],
-                state_since_utc=_utc(self.state_since_ns) if self.state_since_ns else None,
+                state_since_utc=_utc(self.wall_ns(self.state_since_ns)) if self.state_since_ns else None,
                 state_since_s=None if self.state_since_ns is None
                 else round((now_ns - self.state_since_ns) / NS, 1),
                 reason=self.state_reason,
                 privacy=self.state == "PRIVACY",
                 suppressed=self.suppressed, suppress_reason=self.suppress_reason,
-                visit_started_utc=None if self.visit_start_ns is None else _utc(self.visit_start_ns),
+                visit_started_utc=None if self.visit_start_ns is None
+                else _utc(self.wall_ns(self.visit_start_ns)),
                 request_basis=self.request_basis, door_open=self.door_open,
                 assumption="Single-resident operating assumption for this demonstration; "
                            "occupancy is never counted or verified as exactly one person.",

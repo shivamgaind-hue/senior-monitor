@@ -29,7 +29,8 @@ def const(d):
 
 @pytest.fixture
 def machine(tmp_path):
-    return C.CareMachine(tmp_path / "care")
+    # wall_offset_ns=0 keeps the synthetic epoch-based T0 deterministic in tests.
+    return C.CareMachine(tmp_path / "care", wall_offset_ns=0)
 
 
 # ---------------------------------------------------------------- state machine
@@ -182,7 +183,7 @@ def test_privacy_pauses_activity_timeline(machine):
 
 # ---------------------------------------------------------------------- totals
 def test_totals_visit_not_counted_as_inactivity(tmp_path):
-    m = C.CareMachine(tmp_path / "care")
+    m = C.CareMachine(tmp_path / "care", wall_offset_ns=0)
     t = run(m, T0, 5, const(dec("OCCUPIED", "STATIONARY")))
     t = run(m, t, 6, const(dec("OCCUPIED", "WALKING")))
     m.request_checkin(t, basis="manual_ui")
@@ -210,7 +211,7 @@ def _pkts(rng, t, amp, n=20):
 def doorway():
     rng = np.random.default_rng(7)
     base = rng.normal(30, 2, 56)
-    m = C.CareMachine(None)
+    m = C.CareMachine(None, wall_offset_ns=0)
     cal = []
     for i in range(10):
         cal += _pkts(rng, T0 + i * NS, base + rng.normal(0, 0.3, 56))
@@ -219,7 +220,7 @@ def doorway():
 
 
 def test_doorway_requires_baseline():
-    m = C.CareMachine(None)
+    m = C.CareMachine(None, wall_offset_ns=0)
     out = m.doorway.update([], T0)
     assert out["baseline"] == "MISSING"
     assert out["classification"] is None
@@ -276,7 +277,7 @@ def test_doorway_presence_vs_pass_by(doorway):
 def test_doorway_trigger_only_requests_and_only_when_monitoring(tmp_path):
     rng = np.random.default_rng(3)
     base = rng.normal(30, 2, 56)
-    m = C.CareMachine(tmp_path / "care")
+    m = C.CareMachine(tmp_path / "care", wall_offset_ns=0)
     cal = []
     for i in range(10):
         cal += _pkts(rng, T0 + i * NS, base + rng.normal(0, 0.3, 56))
@@ -302,7 +303,7 @@ def test_doorway_trigger_only_requests_and_only_when_monitoring(tmp_path):
 # --------------------------------------------------------------- persistence
 def test_persistence_roundtrip(tmp_path):
     folder = tmp_path / "care"
-    m = C.CareMachine(folder)
+    m = C.CareMachine(folder, wall_offset_ns=0)
     t = run(m, T0, 5, const(dec("OCCUPIED", "STATIONARY")))
     rng = np.random.default_rng(11)
     cal = []
@@ -311,7 +312,7 @@ def test_persistence_roundtrip(tmp_path):
     m.capture_doorway_baseline(t + 10 * NS, cal)
     m.request_checkin(t + 11 * NS, basis="manual_button")
     assert (folder / "events.jsonl").is_file()
-    m2 = C.CareMachine(folder)
+    m2 = C.CareMachine(folder, wall_offset_ns=0)
     assert m2.state == "CHECKIN_REQUESTED"
     assert m2.request_basis == "manual_button"
     assert m2.doorway.baseline is not None
@@ -376,8 +377,23 @@ def test_state_privacy_redaction():
     assert out["anomalies"] is None
 
 
+def test_wall_clock_offset_applied():
+    """The app feeds host monotonic ns; events, days and totals must use wall time."""
+    import time as _t
+    m = C.CareMachine(None)  # default: real wall offset, like the running studio
+    t = _t.monotonic_ns()
+    for i in range(10):
+        m.update(t + i * int(0.5 * NS), dec("OCCUPIED", "STATIONARY"), streams={}, live=True)
+    e = m.events[-1]
+    assert e["utc"][:4] == _t.strftime("%Y", _t.gmtime())
+    assert e["day"] == _t.strftime("%Y-%m-%d")
+    snap = m.snapshot(t + 10 * NS)
+    assert snap["totals"]["day"] == e["day"]
+    assert snap["state_since_utc"][:4] == e["utc"][:4]
+
+
 def test_config_validation():
-    m = C.CareMachine(None)
+    m = C.CareMachine(None, wall_offset_ns=0)
     with pytest.raises(ValueError):
         m.apply_config({"exit_s": 1})  # below limit
     m.apply_config({"exit_s": 30, "doorway": {"enabled": False}})
